@@ -70,7 +70,9 @@ class BDIAgent:
             if chosen is None:
                 record.note = "nothing to pursue; idle"
                 return self.trace
-            steps, plan_reason = self.deliberator.plan(chosen, self.beliefs, self.actions)
+            steps, plan_reason = self.deliberator.plan(
+                chosen, self.beliefs, self.actions, context=self.goal_context
+            )
             self.intention = Intention(
                 desire=chosen, plan=steps, committed_cycle=self.cycle
             )
@@ -130,7 +132,12 @@ class BDIAgent:
         self._replans_used += 1
         try:
             revised, reason = self.deliberator.replan(
-                self.intention.desire, step, observation, self.beliefs, self.actions
+                self.intention.desire,
+                step,
+                observation,
+                self.beliefs,
+                self.actions,
+                context=self.goal_context,
             )
         except DeliberationError as e:
             record.note = f"replan error: {e}"

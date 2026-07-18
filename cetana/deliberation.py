@@ -77,6 +77,9 @@ respond {{"options": [], "chosen": null, "reason": "..."}}.
 PLAN_PROMPT = """\
 You are the planning faculty of a BDI agent.
 
+The agent's overall goal context:
+{context}
+
 Committed goal: {desire}
 
 Current beliefs:
@@ -94,6 +97,9 @@ Produce a short plan (1-{max_steps} steps). Respond with JSON:
 
 REPLAN_PROMPT = """\
 You are the planning faculty of a BDI agent. A step just FAILED.
+
+The agent's overall goal context:
+{context}
 
 Committed goal: {desire}
 
@@ -145,9 +151,14 @@ class Deliberator:
         return options, chosen, str(data.get("reason", ""))
 
     def plan(
-        self, desire: Desire, beliefs: BeliefStore, actions: ActionRegistry
+        self,
+        desire: Desire,
+        beliefs: BeliefStore,
+        actions: ActionRegistry,
+        context: str = "",
     ) -> Tuple[List[Step], str]:
         prompt = PLAN_PROMPT.format(
+            context=context,
             desire=desire.description,
             beliefs=beliefs.render(),
             actions=actions.render(),
@@ -166,9 +177,11 @@ class Deliberator:
         observation: Any,
         beliefs: BeliefStore,
         actions: ActionRegistry,
+        context: str = "",
     ) -> Tuple[Optional[List[Step]], str]:
         """Revise after failure. Returns (steps or None to give up, reason)."""
         prompt = REPLAN_PROMPT.format(
+            context=context,
             desire=desire.description,
             failed_step=f"{failed_step.action}({failed_step.args})",
             observation=observation,
