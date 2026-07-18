@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=45", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cetana"
+version = "0.1.0"
+description = "Auditable BDI (belief-desire-intention) agents with LLM deliberation — explicit beliefs, committed intentions, and a trace that answers 'why'"
+readme = "README.md"
+license = {file = "LICENSE"}
+authors = [
+    {name = "Ravindu Pabasara Karunarathna", email = "karurpabe@gmail.com"}
+]
+maintainers = [
+    {name = "Ravindu Pabasara Karunarathna", email = "karurpabe@gmail.com"}
+]
+keywords = ["bdi", "agents", "cognitive architecture", "llm", "beliefs", "intentions", "agentic ai", "neuro-symbolic"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+requires-python = ">=3.9"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/RavinduPabasara/cetana"
+Documentation = "https://github.com/RavinduPabasara/cetana#readme"
+Repository = "https://github.com/RavinduPabasara/cetana"
+"Bug Tracker" = "https://github.com/RavinduPabasara/cetana/issues"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=6.0",
+    "pytest-cov>=2.0",
+    "black>=21.0",
+    "flake8>=3.8",
+    "mypy>=0.800",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["cetana*"]
+
+[tool.setuptools.package-data]
+cetana = ["py.typed"]
+
+[tool.black]
+line-length = 88
+
+[tool.mypy]
+python_version = "3.9"
+warn_return_any = true
+warn_unused_configs = true
