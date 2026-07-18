@@ -58,7 +58,7 @@ import anthropic
 client = anthropic.Anthropic()
 def llm(prompt):
     msg = client.messages.create(
-        model="claude-sonnet-5", max_tokens=1024,
+        model="claude-opus-4-8", max_tokens=1024,
         messages=[{"role": "user", "content": prompt}],
     )
     return msg.content[0].text
