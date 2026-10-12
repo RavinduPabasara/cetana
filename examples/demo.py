@@ -30,25 +30,45 @@ def cook_rice(cups=1):
 
 
 SCRIPT = [
-    json.dumps({
-        "options": [
-            {"id": "toast", "description": "Make toast for breakfast", "priority": 0.8},
-            {"id": "rice", "description": "Cook rice", "priority": 0.6},
-        ],
-        "chosen": "toast",
-        "reason": "toast is quicker",
-    }),
-    json.dumps({
-        "plan": [
-            {"action": "check_pantry", "args": {}, "rationale": "verify ingredients"},
-            {"action": "make_toast", "args": {}, "rationale": "toast the bread"},
-        ],
-        "reason": "check first, then toast",
-    }),
-    json.dumps({
-        "plan": [{"action": "cook_rice", "args": {"cups": 2}, "rationale": "bread is out, rice is in"}],
-        "reason": "no bread — switch to rice",
-    }),
+    json.dumps(
+        {
+            "options": [
+                {
+                    "id": "toast",
+                    "description": "Make toast for breakfast",
+                    "priority": 0.8,
+                },
+                {"id": "rice", "description": "Cook rice", "priority": 0.6},
+            ],
+            "chosen": "toast",
+            "reason": "toast is quicker",
+        }
+    ),
+    json.dumps(
+        {
+            "plan": [
+                {
+                    "action": "check_pantry",
+                    "args": {},
+                    "rationale": "verify ingredients",
+                },
+                {"action": "make_toast", "args": {}, "rationale": "toast the bread"},
+            ],
+            "reason": "check first, then toast",
+        }
+    ),
+    json.dumps(
+        {
+            "plan": [
+                {
+                    "action": "cook_rice",
+                    "args": {"cups": 2},
+                    "rationale": "bread is out, rice is in",
+                }
+            ],
+            "reason": "no bread — switch to rice",
+        }
+    ),
 ]
 responses = iter(SCRIPT)
 

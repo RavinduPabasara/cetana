@@ -22,7 +22,7 @@ from .deliberation import LLM, DeliberationError, Deliberator
 from .intentions import Desire, Intention, IntentionStatus, Step
 from .trace import CycleRecord, Trace
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "BDIAgent",

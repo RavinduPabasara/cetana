@@ -27,6 +27,11 @@ class CycleRecord:
     intention_status: Optional[str] = None
     note: str = ""
 
+    def add_note(self, text: str) -> None:
+        """Append to the note, so several events in one cycle all show."""
+        if text:
+            self.note = f"{self.note}; {text}" if self.note else text
+
 
 class Trace:
     def __init__(self) -> None:
@@ -58,7 +63,9 @@ class Trace:
                 lines.append(f"  plan: {' -> '.join(r.plan)}")
             if r.executed:
                 status = "ok" if r.result_ok else "FAILED"
-                lines.append(f"  executed: {r.executed} [{status}] obs={r.observation!r}")
+                lines.append(
+                    f"  executed: {r.executed} [{status}] obs={r.observation!r}"
+                )
             if r.intention_status:
                 lines.append(f"  intention: {r.intention_status}")
             if r.note:

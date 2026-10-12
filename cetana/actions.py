@@ -9,8 +9,9 @@ caught and handled, not silently improvised around.
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterator
+from typing import Any, Callable, Dict, Iterator, Optional
 
 
 @dataclass
@@ -34,9 +35,7 @@ class ActionRegistry:
     def __init__(self) -> None:
         self._actions: Dict[str, "RegisteredAction"] = {}
 
-    def register(
-        self, name: str, description: str
-    ) -> Callable[[ActionFn], ActionFn]:
+    def register(self, name: str, description: str) -> Callable[[ActionFn], ActionFn]:
         """Decorator: ``@actions.register("open_door", "Opens a named door")``."""
 
         def decorator(fn: ActionFn) -> ActionFn:
@@ -58,10 +57,11 @@ class ActionRegistry:
         return iter(self._actions.values())
 
     def render(self) -> str:
-        """Listing shown to the LLM during planning."""
+        """Listing shown to the LLM during planning, with each action's
+        parameters so the planner does not have to guess argument names."""
         if not self._actions:
             return "(no actions available)"
-        return "\n".join(f"- {a.name}: {a.description}" for a in self)
+        return "\n".join(f"- {a.name}{a.params}: {a.description}" for a in self)
 
 
 @dataclass
@@ -72,3 +72,39 @@ class RegisteredAction:
 
     def __call__(self, **kwargs: Any) -> ActionResult:
         return self.fn(**kwargs)
+
+    @property
+    def _signature(self) -> Optional[inspect.Signature]:
+        try:
+            return inspect.signature(self.fn)
+        except (TypeError, ValueError):  # some builtins have no signature
+            return None
+
+    @property
+    def params(self) -> str:
+        """Parameter list for the planner, e.g. ``(dish, servings=2)``."""
+        sig = self._signature
+        if sig is None:
+            return "(...)"
+        parts = []
+        for p in sig.parameters.values():
+            if p.kind is p.VAR_KEYWORD:
+                parts.append(f"**{p.name}")
+            elif p.kind is p.VAR_POSITIONAL:
+                continue  # actions are called with keyword arguments only
+            elif p.default is p.empty:
+                parts.append(p.name)
+            else:
+                parts.append(f"{p.name}={p.default!r}")
+        return f"({', '.join(parts)})"
+
+    def check_args(self, args: Dict[str, Any]) -> Optional[str]:
+        """Return why ``args`` cannot be passed to this action, or None."""
+        sig = self._signature
+        if sig is None:
+            return None
+        try:
+            sig.bind(**args)
+        except TypeError as e:
+            return str(e)
+        return None

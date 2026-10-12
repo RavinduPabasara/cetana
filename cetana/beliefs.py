@@ -7,7 +7,7 @@ This is the point of a BDI architecture: you can always ask an agent
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, Iterator, Optional
 
@@ -92,5 +92,7 @@ class BeliefStore:
             return "(no beliefs)"
         lines = []
         for b in sorted(self._beliefs.values(), key=lambda b: b.key):
-            lines.append(f"- {b.key} = {b.value!r}  [{b.source.value}, cycle {b.cycle}]")
+            lines.append(
+                f"- {b.key} = {b.value!r}  [{b.source.value}, cycle {b.cycle}]"
+            )
         return "\n".join(lines)

@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from cetana import ActionRegistry, BDIAgent, IntentionStatus, fail, ok
+from cetana import ActionRegistry, BDIAgent, fail, ok
 
 
 class ScriptedLLM:
@@ -92,7 +92,9 @@ class TestHappyPath:
 
     def test_idle_when_nothing_to_pursue(self):
         actions, _ = make_kitchen()
-        llm = ScriptedLLM(json.dumps({"options": [], "chosen": None, "reason": "all done"}))
+        llm = ScriptedLLM(
+            json.dumps({"options": [], "chosen": None, "reason": "all done"})
+        )
         agent = BDIAgent("Feed the household", llm, actions)
         trace = agent.run()
         assert trace.last.note == "nothing to pursue; idle"
@@ -110,13 +112,21 @@ class TestFailureHandling:
             }
         )
         plan_toast = json.dumps(
-            {"plan": [{"action": "burn_toast", "args": {}, "rationale": "try toast"}],
-             "reason": "toast first"}
+            {
+                "plan": [
+                    {"action": "burn_toast", "args": {}, "rationale": "try toast"}
+                ],
+                "reason": "toast first",
+            }
         )
         replan_rice = json.dumps(
-            {"plan": [{"action": "boil_water", "args": {}, "rationale": "rice instead"},
-                      {"action": "add_rice", "args": {}, "rationale": "fallback"}],
-             "reason": "toast impossible, cook rice"}
+            {
+                "plan": [
+                    {"action": "boil_water", "args": {}, "rationale": "rice instead"},
+                    {"action": "add_rice", "args": {}, "rationale": "fallback"},
+                ],
+                "reason": "toast impossible, cook rice",
+            }
         )
         llm = ScriptedLLM(deliberate, plan_toast, replan_rice)
         agent = BDIAgent("Feed the household", llm, actions)
@@ -128,12 +138,17 @@ class TestFailureHandling:
     def test_give_up_drops_intention(self):
         actions, _ = make_kitchen()
         deliberate = json.dumps(
-            {"options": [{"id": "t", "description": "Make toast", "priority": 0.8}],
-             "chosen": "t", "reason": "breakfast"}
+            {
+                "options": [{"id": "t", "description": "Make toast", "priority": 0.8}],
+                "chosen": "t",
+                "reason": "breakfast",
+            }
         )
         plan_toast = json.dumps(
-            {"plan": [{"action": "burn_toast", "args": {}, "rationale": "try"}],
-             "reason": "attempt"}
+            {
+                "plan": [{"action": "burn_toast", "args": {}, "rationale": "try"}],
+                "reason": "attempt",
+            }
         )
         give_up = json.dumps({"plan": None, "reason": "no working toaster"})
         idle = json.dumps({"options": [], "chosen": None, "reason": "nothing viable"})
@@ -146,16 +161,25 @@ class TestFailureHandling:
     def test_replan_budget_exhaustion_fails_intention(self):
         actions, log = make_kitchen()
         deliberate = json.dumps(
-            {"options": [{"id": "t", "description": "Toast forever", "priority": 1.0}],
-             "chosen": "t", "reason": "stubborn"}
+            {
+                "options": [
+                    {"id": "t", "description": "Toast forever", "priority": 1.0}
+                ],
+                "chosen": "t",
+                "reason": "stubborn",
+            }
         )
         plan = json.dumps(
-            {"plan": [{"action": "burn_toast", "args": {}, "rationale": "try"}],
-             "reason": "attempt"}
+            {
+                "plan": [{"action": "burn_toast", "args": {}, "rationale": "try"}],
+                "reason": "attempt",
+            }
         )
         retry = json.dumps(
-            {"plan": [{"action": "burn_toast", "args": {}, "rationale": "again"}],
-             "reason": "retry"}
+            {
+                "plan": [{"action": "burn_toast", "args": {}, "rationale": "again"}],
+                "reason": "retry",
+            }
         )
         idle = json.dumps({"options": [], "chosen": None, "reason": "done"})
         llm = ScriptedLLM(deliberate, plan, retry, retry, idle)
@@ -171,8 +195,10 @@ class TestGuardrails:
         actions, _ = make_kitchen()
         deliberate = DELIBERATE_COOK
         bad_plan = json.dumps(
-            {"plan": [{"action": "order_pizza", "args": {}, "rationale": "easy"}],
-             "reason": "shortcut"}
+            {
+                "plan": [{"action": "order_pizza", "args": {}, "rationale": "easy"}],
+                "reason": "shortcut",
+            }
         )
         llm = ScriptedLLM(deliberate, bad_plan)
         agent = BDIAgent("Feed the household", llm, actions)
@@ -211,3 +237,165 @@ class TestAuditability:
         assert any(
             b.key == "rice_available" and b.value is True for b in agent.beliefs.history
         )
+
+
+def plan_json(*steps, reason="r"):
+    return json.dumps(
+        {
+            "plan": [{"action": a, "args": args, "rationale": ""} for a, args in steps],
+            "reason": reason,
+        }
+    )
+
+
+DELIBERATE_TOAST = json.dumps(
+    {
+        "options": [{"id": "t", "description": "Make toast", "priority": 0.8}],
+        "chosen": "t",
+        "reason": "breakfast",
+    }
+)
+IDLE = json.dumps({"options": [], "chosen": None, "reason": "nothing viable"})
+
+
+class TestRobustness:
+    def test_empty_replan_gives_up_instead_of_succeeding(self):
+        actions, _ = make_kitchen()
+        llm = ScriptedLLM(
+            DELIBERATE_TOAST,
+            plan_json(("burn_toast", {})),
+            json.dumps({"plan": [], "reason": ""}),
+            IDLE,
+        )
+        agent = BDIAgent("Feed the household", llm, actions)
+        trace = agent.run()
+        statuses = [r.intention_status for r in trace.records if r.intention_status]
+        assert statuses == ["dropped"]
+        assert agent.beliefs.get("achieved.t") is None
+
+    def test_action_exception_is_a_failed_step(self):
+        actions, log = make_kitchen()
+
+        @actions.register("explode", "Raises an error")
+        def explode():
+            raise RuntimeError("kaboom")
+
+        llm = ScriptedLLM(
+            DELIBERATE_COOK,
+            plan_json(("explode", {})),
+            plan_json(("boil_water", {})),
+        )
+        agent = BDIAgent("Feed the household", llm, actions)
+        trace = agent.run()
+        assert trace.records[0].result_ok is False
+        assert trace.records[0].observation == "RuntimeError: kaboom"
+        assert "RuntimeError: kaboom" in llm.prompts[2]  # the replan prompt
+        assert log == ["boil_water"]
+
+    def test_action_returning_plain_value_is_a_failed_step(self):
+        actions, _ = make_kitchen()
+        actions.add("sloppy", "Forgets to return ok()", lambda: "done")
+        llm = ScriptedLLM(DELIBERATE_COOK, plan_json(("sloppy", {})))
+        agent = BDIAgent("Feed the household", llm, actions, max_replans=0)
+        trace = agent.run()
+        assert "not an ActionResult" in trace.records[0].observation
+        assert trace.records[0].intention_status == "failed"
+
+    def test_bad_arguments_rejected_at_planning(self):
+        actions, _ = make_kitchen()
+        llm = ScriptedLLM(DELIBERATE_COOK, plan_json(("add_rice", {"kilos": 2})))
+        agent = BDIAgent("Feed the household", llm, actions)
+        from cetana import DeliberationError
+
+        with pytest.raises(DeliberationError, match="bad arguments"):
+            agent.step()
+        assert "planning error" in agent.trace.last.note
+
+    def test_bad_arguments_in_replan_fail_the_intention(self):
+        actions, _ = make_kitchen()
+        llm = ScriptedLLM(
+            DELIBERATE_TOAST,
+            plan_json(("burn_toast", {})),
+            plan_json(("boil_water", {"litres": 1})),
+        )
+        agent = BDIAgent("Feed the household", llm, actions)
+        trace = agent.run()
+        assert trace.records[0].intention_status == "failed"
+        assert "bad arguments" in trace.records[0].note
+
+    def test_actions_rendered_with_parameters(self):
+        actions, _ = make_kitchen()
+        assert "- add_rice(cups=1): Add rice to the pot" in actions.render()
+        assert "- boil_water(): Boil a pot of water" in actions.render()
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            "[1, 2]",
+            "I would rather not decide.",
+            json.dumps({"options": "cook", "chosen": "cook"}),
+            json.dumps({"options": ["cook"], "chosen": "cook"}),
+            json.dumps({"options": [{"id": "c", "priority": "high"}], "chosen": "c"}),
+        ],
+    )
+    def test_malformed_deliberation_raises_deliberation_error(self, response):
+        actions, _ = make_kitchen()
+        agent = BDIAgent("Feed the household", ScriptedLLM(response), actions)
+        from cetana import DeliberationError
+
+        with pytest.raises(DeliberationError):
+            agent.step()
+        assert agent.trace.last.note.startswith("deliberation error")
+
+    def test_malformed_plan_steps_raise_deliberation_error(self):
+        actions, _ = make_kitchen()
+        bad = json.dumps({"plan": ["boil_water"], "reason": ""})
+        agent = BDIAgent("Feed", ScriptedLLM(DELIBERATE_COOK, bad), actions)
+        from cetana import DeliberationError
+
+        with pytest.raises(DeliberationError, match="must be an object"):
+            agent.step()
+
+
+class TestReconsideration:
+    def test_bold_agent_ignores_percepts(self):
+        actions, log = make_kitchen()
+        llm = ScriptedLLM(DELIBERATE_COOK, PLAN_COOK)
+        agent = BDIAgent("Feed the household", llm, actions)
+        agent.step()
+        agent.step({"guests_cancelled": True})
+        assert log == ["boil_water", "add_rice:2"]
+
+    def test_reconsider_drops_and_redeliberates(self):
+        actions, log = make_kitchen()
+        llm = ScriptedLLM(DELIBERATE_COOK, PLAN_COOK, IDLE)
+        seen = []
+
+        def reconsider(intention, percepts):
+            seen.append((intention.desire.id, percepts))
+            return percepts.get("guests_cancelled", False)
+
+        agent = BDIAgent("Feed the household", llm, actions, reconsider=reconsider)
+        agent.step()
+        agent.step({"guests_cancelled": True})
+        assert seen == [("cook", {"guests_cancelled": True})]
+        assert log == ["boil_water"]  # add_rice never ran
+        record = agent.trace.last
+        assert record.intention_status == "dropped"
+        assert record.note == (
+            "reconsidered after new percepts; dropped: Cook rice for dinner; "
+            "nothing to pursue; idle"
+        )
+        assert agent.intention is None
+
+    def test_reconsider_not_called_without_percepts(self):
+        actions, _ = make_kitchen()
+        calls = []
+        agent = BDIAgent(
+            "Feed the household",
+            ScriptedLLM(DELIBERATE_COOK, PLAN_COOK),
+            actions,
+            reconsider=lambda i, p: calls.append(p) or False,
+        )
+        agent.run()
+        assert calls == []

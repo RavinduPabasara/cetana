@@ -14,22 +14,43 @@ a BDI agent from a prompt loop.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
-from .actions import ActionRegistry
+from .actions import ActionRegistry, ActionResult, fail
 from .beliefs import BeliefStore, Source
 from .deliberation import LLM, DeliberationError, Deliberator
 from .intentions import Intention, IntentionStatus
-from .trace import Trace
+from .trace import CycleRecord, Trace
+
+_IDLE = "nothing to pursue; idle"
+
+Reconsider = Callable[[Intention, Dict[str, Any]], bool]
 
 
 class BDIAgent:
+    """A BDI agent.
+
+    Args:
+        goal_context: What the agent is for, shown to the LLM at every
+            deliberation.
+        llm: Any callable ``(prompt: str) -> str``.
+        actions: The agent's capabilities.
+        max_replans: How many times a failing intention may be replanned
+            before it is marked failed.
+        reconsider: Optional ``(intention, percepts) -> bool``, called when
+            new percepts arrive while an intention is active. Returning True
+            drops the intention and deliberates afresh in the same cycle. By
+            default the agent never reconsiders (a "bold" agent, in Kinny &
+            Georgeff's terms) and only re-deliberates when an intention ends.
+    """
+
     def __init__(
         self,
         goal_context: str,
         llm: LLM,
         actions: Optional[ActionRegistry] = None,
         max_replans: int = 2,
+        reconsider: Optional[Reconsider] = None,
     ) -> None:
         self.goal_context = goal_context
         self.actions = actions or ActionRegistry()
@@ -39,6 +60,7 @@ class BDIAgent:
         self.trace = Trace()
         self.cycle = 0
         self.max_replans = max_replans
+        self.reconsider = reconsider
         self._replans_used = 0
 
     # -- construction helpers -------------------------------------------------
@@ -60,45 +82,68 @@ class BDIAgent:
             record.beliefs_changed.append(key)
         record.percepts = dict(percepts or {})
 
-        # 2. Deliberate only when uncommitted.
-        if self.intention is None or self.intention.status is not IntentionStatus.ACTIVE:
-            options, chosen, reason = self.deliberator.deliberate(
-                self.goal_context, self.beliefs, self.actions
-            )
+        # 2. Optionally reconsider the current commitment in light of percepts.
+        if (
+            percepts
+            and self.reconsider is not None
+            and self.intention is not None
+            and self.reconsider(self.intention, dict(percepts))
+        ):
+            dropped = self.intention.desire.description
+            self._finish(IntentionStatus.DROPPED, record)
+            record.add_note(f"reconsidered after new percepts; dropped: {dropped}")
+
+        # 3. Deliberate only when uncommitted.
+        if (
+            self.intention is None
+            or self.intention.status is not IntentionStatus.ACTIVE
+        ):
+            try:
+                options, chosen, reason = self.deliberator.deliberate(
+                    self.goal_context, self.beliefs, self.actions
+                )
+            except DeliberationError as e:
+                record.add_note(f"deliberation error: {e}")
+                raise
             record.options = [f"{d.id}: {d.description}" for d in options]
             record.deliberation_reason = reason
             if chosen is None:
-                record.note = "nothing to pursue; idle"
+                record.add_note(_IDLE)
                 return self.trace
-            steps, plan_reason = self.deliberator.plan(
-                chosen, self.beliefs, self.actions, context=self.goal_context
-            )
+            try:
+                steps, plan_reason = self.deliberator.plan(
+                    chosen, self.beliefs, self.actions, context=self.goal_context
+                )
+            except DeliberationError as e:
+                record.chosen = chosen.description
+                record.add_note(f"planning error: {e}")
+                raise
             self.intention = Intention(
                 desire=chosen, plan=steps, committed_cycle=self.cycle
             )
             self._replans_used = 0
             record.chosen = chosen.description
             record.plan = [s.action for s in steps]
-            record.note = plan_reason
+            record.add_note(plan_reason)
 
-        # 3. Execute the next step of the committed intention.
+        # 4. Execute the next step of the committed intention.
         step = self.intention.current_step
         if step is None:
             self._finish(IntentionStatus.SUCCEEDED, record)
             return self.trace
 
-        result = self.actions[step.action](**step.args)
+        result = self._execute(step.action, step.args)
         record.executed = f"{step.action}({step.args})"
         record.result_ok = result.ok
         record.observation = result.observation
 
-        # 4. Observation becomes a belief either way.
+        # 5. Observation becomes a belief either way.
         self.beliefs.adopt(
             f"last_result.{step.action}", result.observation, Source.ACTION, self.cycle
         )
         record.beliefs_changed.append(f"last_result.{step.action}")
 
-        # 5. Update the intention.
+        # 6. Update the intention.
         if result.ok:
             self.intention.advance()
             if self.intention.done:
@@ -117,7 +162,7 @@ class BDIAgent:
             self.step(percepts if first else None)
             first = False
             last = self.trace.last
-            if last is not None and last.note == "nothing to pursue; idle":
+            if last is not None and last.note.endswith(_IDLE):
                 break
             if self.intention is None:
                 break
@@ -125,14 +170,31 @@ class BDIAgent:
 
     # -- internals ------------------------------------------------------------
 
-    def _handle_failure(self, step: Any, observation: Any, record: Any) -> None:
+    def _execute(self, name: str, args: Dict[str, Any]) -> ActionResult:
+        """Run an action. An exception, or a return value that is not an
+        ActionResult, is a failed step (and so triggers a replan), not a
+        crash of the whole agent."""
+        try:
+            result = self.actions[name](**args)
+        except Exception as e:
+            return fail(f"{type(e).__name__}: {e}")
+        if not isinstance(result, ActionResult):
+            return fail(
+                f"action {name!r} returned {type(result).__name__}, not an "
+                "ActionResult; return ok(...) or fail(...)"
+            )
+        return result
+
+    def _handle_failure(self, step: Any, observation: Any, record: CycleRecord) -> None:
+        intention = self.intention
+        assert intention is not None
         if self._replans_used >= self.max_replans:
             self._finish(IntentionStatus.FAILED, record)
             return
         self._replans_used += 1
         try:
             revised, reason = self.deliberator.replan(
-                self.intention.desire,
+                intention.desire,
                 step,
                 observation,
                 self.beliefs,
@@ -140,25 +202,28 @@ class BDIAgent:
                 context=self.goal_context,
             )
         except DeliberationError as e:
-            record.note = f"replan error: {e}"
+            record.add_note(f"replan error: {e}")
             self._finish(IntentionStatus.FAILED, record)
             return
         if revised is None:
-            record.note = f"gave up: {reason}"
+            record.add_note(f"gave up: {reason}")
             self._finish(IntentionStatus.DROPPED, record)
             return
-        self.intention.advance()  # move past the failed step
-        self.intention.replace_remaining(revised)
-        record.note = f"replanned: {reason}"
+        intention.advance()  # move past the failed step
+        intention.replace_remaining(revised)
+        record.add_note(f"replanned: {reason}")
         record.plan = [s.action for s in revised]
 
-    def _finish(self, status: IntentionStatus, record: Any) -> None:
+    def _finish(self, status: IntentionStatus, record: CycleRecord) -> None:
         assert self.intention is not None
         self.intention.status = status
         record.intention_status = status.value
         if status is IntentionStatus.SUCCEEDED:
             self.beliefs.adopt(
-                f"achieved.{self.intention.desire.id}", True, Source.INFERENCE, self.cycle
+                f"achieved.{self.intention.desire.id}",
+                True,
+                Source.INFERENCE,
+                self.cycle,
             )
         self.intention = None
 

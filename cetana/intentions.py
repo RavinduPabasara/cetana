@@ -71,8 +71,9 @@ class Intention:
         self.plan = self.plan[: self.cursor] + steps
 
     def render(self) -> str:
-        marker = lambda i: "->" if i == self.cursor else ("ok" if i < self.cursor else "  ")
         lines = [f"Intention[{self.status.value}] {self.desire.description}"]
         for i, s in enumerate(self.plan):
-            lines.append(f"  {marker(i)} {s.action}({', '.join(f'{k}={v!r}' for k, v in s.args.items())})")
+            marker = "->" if i == self.cursor else ("ok" if i < self.cursor else "  ")
+            args = ", ".join(f"{k}={v!r}" for k, v in s.args.items())
+            lines.append(f"  {marker} {s.action}({args})")
         return "\n".join(lines)

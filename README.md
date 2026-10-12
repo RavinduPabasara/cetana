@@ -21,8 +21,9 @@ over time.
   cycle, so behaviour is stable, cheap, and predictable
 - The **LLM is consulted at exactly two points** — option generation and
   planning — through a provider-agnostic `(prompt) -> str` callable
-- Plans may only use **registered actions**; a hallucinated capability is a
-  caught error, not silent improvisation
+- Plans may only use **registered actions**, called with arguments that fit
+  their signatures; a hallucinated capability or argument is rejected before
+  anything runs, not silently improvised around
 - Every cycle is recorded: `agent.explain()` answers *"why did you do that?"*
   with the actual cognitive history
 
@@ -58,7 +59,7 @@ import anthropic
 client = anthropic.Anthropic()
 def llm(prompt):
     msg = client.messages.create(
-        model="claude-opus-4-8", max_tokens=1024,
+        model="claude-opus-5-5", max_tokens=1024,
         messages=[{"role": "user", "content": prompt}],
     )
     return msg.content[0].text
@@ -100,6 +101,31 @@ the intention succeeds, fails, or is deliberately dropped. Fewer LLM calls,
 stabler behaviour, and a meaningful answer to "what is the agent doing right
 now?": read `agent.intention`.
 
+Commitment is the default, not a cage. Pass `reconsider` to decide when new
+percepts should break it:
+
+```python
+def reconsider(intention, percepts):
+    return percepts.get("guests_cancelled", False)
+
+agent = BDIAgent("Feed the household dinner", llm, actions, reconsider=reconsider)
+```
+
+It is plain Python, so *when* to reconsider stays an architectural decision
+you can test, rather than something the LLM is asked every cycle.
+
+## When things go wrong
+
+| What happens | What the agent does |
+|---|---|
+| An action raises, or returns something other than `ok()` / `fail()` | The step fails with the error as its observation, and the agent replans |
+| A plan names an unknown action, or arguments the action doesn't accept | `DeliberationError` (while replanning: the intention fails) |
+| The LLM's reply is not a JSON object of the expected shape | `DeliberationError` |
+| The replanner gives up, or returns an empty plan | The intention is dropped, never marked achieved |
+| Replans run out (`max_replans`) | The intention fails |
+
+Every one of these is recorded in the trace, so `agent.explain()` shows it.
+
 ## Testing your agent
 
 The LLM port makes agents deterministic under test:
@@ -117,7 +143,7 @@ This library's own test suite works exactly this way.
 
 ## Status & roadmap
 
-Early release (0.1.0) — the core loop, belief store, commitment machinery,
+Early release (0.2.0) — the core loop, belief store, commitment machinery,
 trace, and failure handling are complete and tested. Planned: belief decay
 and confidence-weighted revision, multiple concurrent intentions with
 priority scheduling, a structured-output deliberation mode, and provider

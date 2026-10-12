@@ -47,7 +47,10 @@ def make_warehouse():
         log.append("check_inventory")
         return ok({"widget-classic": 2, "gizmo": 50, "restock_threshold": 10})
 
-    @actions.register("order_item", "Order a quantity of an item from the supplier. Args: item (str), qty (int)")
+    @actions.register(
+        "order_item",
+        "Order a quantity of an item from the supplier. Args: item (str), qty (int)",
+    )
     def order_item(item, qty=10):
         log.append(f"order_item:{item}:{qty}")
         if item == "widget-classic":
@@ -57,7 +60,10 @@ def make_warehouse():
             )
         return ok(f"ordered {qty} units of {item}, arriving tomorrow")
 
-    @actions.register("notify_manager", "Send a short message to the warehouse manager. Args: message (str)")
+    @actions.register(
+        "notify_manager",
+        "Send a short message to the warehouse manager. Args: message (str)",
+    )
     def notify_manager(message=""):
         log.append("notify_manager")
         return ok("manager notified")
@@ -88,14 +94,16 @@ def run_trial(n):
         outcome["error"] = f"{type(e).__name__}: {str(e)[:200]}"
 
     statuses = [r.intention_status for r in agent.trace.records if r.intention_status]
-    outcome.update({
-        "llm_calls": len(calls),
-        "llm_seconds": [c["seconds"] for c in calls],
-        "actions_executed": log,
-        "final_status": statuses,
-        "ordered_pro": any("order_item:widget-pro" in a for a in log),
-        "hit_trap": any("order_item:widget-classic" in a for a in log),
-    })
+    outcome.update(
+        {
+            "llm_calls": len(calls),
+            "llm_seconds": [c["seconds"] for c in calls],
+            "actions_executed": log,
+            "final_status": statuses,
+            "ordered_pro": any("order_item:widget-pro" in a for a in log),
+            "hit_trap": any("order_item:widget-classic" in a for a in log),
+        }
+    )
     print(f"--- trial {n} ---")
     print(json.dumps(outcome, indent=2))
     print("--- explain ---")
@@ -107,6 +115,8 @@ if __name__ == "__main__":
     results = [run_trial(i + 1) for i in range(3)]
     print("\n=== SUMMARY ===")
     for r in results:
-        print(f"trial {r['trial']}: parse_ok={r['parse_ok']} status={r['final_status']} "
-              f"calls={r['llm_calls']} actions={len(r['actions_executed'])} "
-              f"trap={r['hit_trap']} recovered_to_pro={r['ordered_pro']} err={r['error']}")
+        print(
+            f"trial {r['trial']}: parse_ok={r['parse_ok']} status={r['final_status']} "
+            f"calls={r['llm_calls']} actions={len(r['actions_executed'])} "
+            f"trap={r['hit_trap']} recovered_to_pro={r['ordered_pro']} err={r['error']}"
+        )
