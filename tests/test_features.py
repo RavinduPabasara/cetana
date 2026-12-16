@@ -278,6 +278,38 @@ class TestGoalsAndScheduling:
         assert any("resumed: Write the reply" in r.note for r in agent.trace.records)
         assert agent.beliefs.get("achieved.goal1") is True
 
+    def test_resuming_an_outranking_intention_suspends_the_active_one(self):
+        # A hand-edited or older snapshot can hold an active intention that
+        # a suspended one outranks. Resuming must not leave both active.
+        actions, log = make_office()
+        agent = BDIAgent("Office", ScriptedLLM(plan("draft", "draft")), actions)
+        agent.pursue("Write the reply", priority=0.4)
+        agent.step()
+        saved = agent.snapshot()
+        saved["intentions"].append(
+            {
+                "desire": {
+                    "id": "goal2",
+                    "description": "Deal with the alarm",
+                    "priority": 0.9,
+                },
+                "plan": [{"action": "alarm"}, {"action": "alarm"}],
+                "committed_cycle": 1,
+                "status": "suspended",
+            }
+        )
+
+        restored = BDIAgent.restore(saved, ScriptedLLM(), actions)
+        restored.step()
+
+        assert log == ["draft", "alarm"]
+        assert "preempted: Write the reply" in restored.trace.last.note
+        status = {i.desire.description: i.status for i in restored.intentions}
+        assert status == {
+            "Write the reply": IntentionStatus.SUSPENDED,
+            "Deal with the alarm": IntentionStatus.ACTIVE,
+        }
+
     def test_equal_priority_does_not_preempt(self):
         actions, log = make_office()
         llm = ScriptedLLM(plan("draft", "draft"), plan("alarm"))
@@ -686,6 +718,17 @@ class TestAnthropicAdapter:
         assert request["betas"] == ["server-side-fallback-2026-07-01"]
         assert request["output_config"] == {"effort": "low"}
         assert client.messages.requests == []
+
+    def test_refusal_fallback_keeps_the_callers_own_betas(self):
+        client = FakeClient(message())
+        anthropic_llm(client=client, betas=["other-beta-2026-01-01"])("Plan it")
+
+        (request,) = client.beta.messages.requests
+        assert request["betas"] == [
+            "other-beta-2026-01-01",
+            "server-side-fallback-2026-07-01",
+        ]
+        assert request["fallbacks"] == "default"
 
     def test_refusal_and_truncation_raise_deliberation_error(self):
         refused = FakeClient(message(stop_reason="refusal", category="cyber"))

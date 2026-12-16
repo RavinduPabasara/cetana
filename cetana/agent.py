@@ -453,6 +453,12 @@ class BDIAgent:
 
         if top is not None:
             if top.status is IntentionStatus.SUSPENDED:
+                # Only one intention is active at a time. Normal running never
+                # lets a suspended intention outrank the active one, but a
+                # restored snapshot can, so the active one yields here.
+                if current is not None:
+                    current.status = IntentionStatus.SUSPENDED
+                    record.add_note(f"preempted: {current.desire.description}")
                 top.status = IntentionStatus.ACTIVE
                 record.add_note(f"resumed: {top.desire.description}")
             return top

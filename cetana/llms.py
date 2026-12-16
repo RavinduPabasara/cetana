@@ -41,7 +41,12 @@ def _request(
     if system is not None:
         request["system"] = system
     if refusal_fallback:
-        request.setdefault("betas", [_FALLBACK_BETA])
+        # The fallbacks parameter is rejected without this beta header, so
+        # add it to any betas the caller passed rather than only by default.
+        betas = list(request.get("betas") or [])
+        if _FALLBACK_BETA not in betas:
+            betas.append(_FALLBACK_BETA)
+        request["betas"] = betas
         request.setdefault("fallbacks", "default")
     return request
 

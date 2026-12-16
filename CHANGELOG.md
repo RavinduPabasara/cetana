@@ -46,6 +46,12 @@
 - If the LLM chose an option id that was not among the options it proposed,
   the agent silently went idle. This now raises `DeliberationError`.
 - The planner's per-step rationale was parsed but never recorded.
+- `anthropic_llm(betas=[...])` dropped the fallback beta header while still
+  sending `fallbacks`, which the API rejects; the header is now added to the
+  caller's betas.
+- Resuming a suspended intention that outranks the active one (possible after
+  `restore()` of an edited snapshot) left two intentions active; the active
+  one is now suspended.
 
 ### Changed
 - `explain()` output has additional lines (`because:`, `beliefs forgotten:`).
