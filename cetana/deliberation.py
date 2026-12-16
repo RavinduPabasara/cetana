@@ -8,46 +8,106 @@ Only two decisions are delegated:
 2. **Planning** — given a committed desire, produce a concrete step sequence
    using only registered actions (and revise it when a step fails).
 
-Everything else — belief revision, commitment persistence, execution,
-success/failure bookkeeping — is deterministic architecture code. An LLM is
-any callable ``(prompt: str) -> str``; the library has no provider
-dependency, so a stub function works for tests and any client works in
-production.
+Everything else — belief revision, commitment persistence, scheduling,
+execution, safety checks, success/failure bookkeeping — is deterministic
+architecture code.
+
+An LLM is any callable taking the prompt and returning either text that
+contains a JSON object, or an already-parsed ``dict`` (for clients using a
+provider's structured-output mode; ``OPTIONS_SCHEMA`` and ``PLAN_SCHEMA``
+describe the expected shapes). The library has no provider dependency, so a
+stub function works for tests and any client works in production.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from .actions import ActionRegistry
 from .beliefs import BeliefStore
 from .intentions import Desire, Step
 
-LLM = Callable[[str], str]
+# (prompt) -> str | dict. With ``BDIAgent.astep`` it may also be async.
+LLM = Callable[[str], Any]
 
 
 class DeliberationError(RuntimeError):
     """The LLM's response could not be turned into a valid decision."""
 
 
-def _extract_json(text: str) -> Dict[str, Any]:
-    """Pull the first JSON object out of an LLM response."""
+OPTIONS_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "options": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "description": {"type": "string"},
+                    "priority": {"type": "number"},
+                },
+                "required": ["id", "description"],
+            },
+        },
+        "chosen": {"type": ["string", "null"]},
+        "reason": {"type": "string"},
+    },
+    "required": ["options", "chosen", "reason"],
+}
+
+PLAN_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "plan": {
+            "type": ["array", "null"],
+            "items": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string"},
+                    "args": {"type": "object"},
+                    "rationale": {"type": "string"},
+                },
+                "required": ["action"],
+            },
+        },
+        "reason": {"type": "string"},
+    },
+    "required": ["plan", "reason"],
+}
+
+
+def _extract_json(response: Any) -> Dict[str, Any]:
+    """Turn an LLM response into a dict: either it already is one, or it is
+    text containing a JSON object (optionally in a code fence, optionally
+    surrounded by prose)."""
+    if isinstance(response, Mapping):
+        return dict(response)
+    if not isinstance(response, str):
+        raise DeliberationError(
+            f"LLM must return text or a dict, got {type(response).__name__}"
+        )
+    text = response
     fenced = re.search(r"```(?:json)?\s*(.+?)```", text, re.DOTALL)
     if fenced:
         text = fenced.group(1)
-    start = min((i for i in (text.find("{"), text.find("[")) if i != -1), default=-1)
-    if start == -1:
-        raise DeliberationError(f"no JSON object found in LLM response: {text[:200]!r}")
     decoder = json.JSONDecoder()
-    try:
-        obj, _ = decoder.raw_decode(text[start:])
-    except json.JSONDecodeError as e:
-        raise DeliberationError(f"invalid JSON in LLM response: {e}") from e
-    if not isinstance(obj, dict):
-        raise DeliberationError(f"expected a JSON object, got {obj!r}")
-    return obj
+    first_error: Optional[json.JSONDecodeError] = None
+    for match in re.finditer(r"\{", text):
+        try:
+            obj, _ = decoder.raw_decode(text[match.start() :])
+        except json.JSONDecodeError as e:
+            first_error = first_error or e
+            continue
+        if isinstance(obj, dict):
+            return obj
+    if first_error is not None:
+        raise DeliberationError(
+            f"invalid JSON in LLM response: {first_error}"
+        ) from first_error
+    raise DeliberationError(f"no JSON object found in LLM response: {text[:200]!r}")
 
 
 def _parse_options(raw: Any) -> List[Desire]:
@@ -144,27 +204,95 @@ To give up respond {{"plan": null, "reason": "..."}}.
 """
 
 
+REPAIR_PROMPT = """\
+{prompt}
+Your previous reply was rejected: {error}
+
+Previous reply:
+{response}
+
+Reply again with only the corrected JSON object.
+"""
+
+
 class Deliberator:
+    """Builds the deliberation prompts and validates the replies.
+
+    The ``*_prompt`` and ``parse_*`` methods are pure, so the agent can run
+    them with a sync or an async LLM. ``deliberate``, ``plan`` and ``replan``
+    are the same steps composed around a direct, synchronous LLM call.
+    """
+
     def __init__(self, llm: LLM, max_options: int = 4, max_steps: int = 6) -> None:
         self.llm = llm
         self.max_options = max_options
         self.max_steps = max_steps
 
+    # -- option generation ----------------------------------------------------
+
+    def options_prompt(
+        self,
+        context: str,
+        beliefs: BeliefStore,
+        actions: ActionRegistry,
+        cycle: Optional[int] = None,
+    ) -> str:
+        return OPTIONS_PROMPT.format(
+            context=context,
+            beliefs=beliefs.render(cycle),
+            actions=actions.render(),
+            max_options=self.max_options,
+        )
+
+    @staticmethod
+    def parse_options(response: Any) -> Tuple[List[Desire], Optional[Desire], str]:
+        data = _extract_json(response)
+        options = _parse_options(data.get("options") or [])
+        chosen_id = data.get("chosen")
+        chosen = next((d for d in options if d.id == chosen_id), None)
+        if chosen_id is not None and chosen is None:
+            # Choosing something it never proposed is a malformed decision,
+            # not a decision to stay idle.
+            raise DeliberationError(
+                f"chosen option {chosen_id!r} is not among the proposed options "
+                f"{[d.id for d in options]}"
+            )
+        return options, chosen, str(data.get("reason", ""))
+
     def deliberate(
         self, context: str, beliefs: BeliefStore, actions: ActionRegistry
     ) -> Tuple[List[Desire], Optional[Desire], str]:
         """Generate options and choose one. Returns (options, chosen, reason)."""
-        prompt = OPTIONS_PROMPT.format(
-            context=context,
-            beliefs=beliefs.render(),
-            actions=actions.render(),
-            max_options=self.max_options,
+        return self.parse_options(
+            self.llm(self.options_prompt(context, beliefs, actions))
         )
-        data = _extract_json(self.llm(prompt))
-        options = _parse_options(data.get("options") or [])
-        chosen_id = data.get("chosen")
-        chosen = next((d for d in options if d.id == chosen_id), None)
-        return options, chosen, str(data.get("reason", ""))
+
+    # -- planning -------------------------------------------------------------
+
+    def plan_prompt(
+        self,
+        desire: Desire,
+        beliefs: BeliefStore,
+        actions: ActionRegistry,
+        context: str = "",
+        cycle: Optional[int] = None,
+    ) -> str:
+        return PLAN_PROMPT.format(
+            context=context,
+            desire=desire.description,
+            beliefs=beliefs.render(cycle),
+            actions=actions.render(),
+            max_steps=self.max_steps,
+        )
+
+    def parse_plan(
+        self, response: Any, actions: ActionRegistry
+    ) -> Tuple[List[Step], str]:
+        data = _extract_json(response)
+        steps = self._parse_steps(data.get("plan"), actions)
+        if not steps:
+            raise DeliberationError("planner returned an empty plan")
+        return steps, str(data.get("reason", ""))
 
     def plan(
         self,
@@ -173,18 +301,44 @@ class Deliberator:
         actions: ActionRegistry,
         context: str = "",
     ) -> Tuple[List[Step], str]:
-        prompt = PLAN_PROMPT.format(
+        prompt = self.plan_prompt(desire, beliefs, actions, context)
+        return self.parse_plan(self.llm(prompt), actions)
+
+    # -- replanning -----------------------------------------------------------
+
+    def replan_prompt(
+        self,
+        desire: Desire,
+        failed_step: Step,
+        observation: Any,
+        beliefs: BeliefStore,
+        actions: ActionRegistry,
+        context: str = "",
+        cycle: Optional[int] = None,
+    ) -> str:
+        return REPLAN_PROMPT.format(
             context=context,
             desire=desire.description,
-            beliefs=beliefs.render(),
+            failed_step=f"{failed_step.action}({failed_step.args})",
+            observation=observation,
+            beliefs=beliefs.render(cycle),
             actions=actions.render(),
-            max_steps=self.max_steps,
         )
-        data = _extract_json(self.llm(prompt))
+
+    def parse_replan(
+        self, response: Any, actions: ActionRegistry
+    ) -> Tuple[Optional[List[Step]], str]:
+        """Returns (steps or None to give up, reason).
+
+        An empty plan also counts as giving up: the failed step's work is
+        still undone, so there is nothing that could make the goal succeed.
+        """
+        data = _extract_json(response)
+        reason = str(data.get("reason", ""))
         steps = self._parse_steps(data.get("plan"), actions)
         if not steps:
-            raise DeliberationError("planner returned an empty plan")
-        return steps, str(data.get("reason", ""))
+            return None, reason or "replanner returned an empty plan"
+        return steps, reason
 
     def replan(
         self,
@@ -195,25 +349,19 @@ class Deliberator:
         actions: ActionRegistry,
         context: str = "",
     ) -> Tuple[Optional[List[Step]], str]:
-        """Revise after failure. Returns (steps or None to give up, reason).
-
-        An empty plan also counts as giving up: the failed step's work is
-        still undone, so there is nothing that could make the goal succeed.
-        """
-        prompt = REPLAN_PROMPT.format(
-            context=context,
-            desire=desire.description,
-            failed_step=f"{failed_step.action}({failed_step.args})",
-            observation=observation,
-            beliefs=beliefs.render(),
-            actions=actions.render(),
+        """Revise after failure. Returns (steps or None to give up, reason)."""
+        prompt = self.replan_prompt(
+            desire, failed_step, observation, beliefs, actions, context
         )
-        data = _extract_json(self.llm(prompt))
-        reason = str(data.get("reason", ""))
-        steps = self._parse_steps(data.get("plan"), actions)
-        if not steps:
-            return None, reason or "replanner returned an empty plan"
-        return steps, reason
+        return self.parse_replan(self.llm(prompt), actions)
+
+    # -- shared ---------------------------------------------------------------
+
+    @staticmethod
+    def repair_prompt(prompt: str, response: Any, error: Exception) -> str:
+        """The original prompt plus the rejected reply and why it was
+        rejected, for one more attempt."""
+        return REPAIR_PROMPT.format(prompt=prompt, response=response, error=error)
 
     @staticmethod
     def _parse_steps(raw: Any, actions: ActionRegistry) -> List[Step]:

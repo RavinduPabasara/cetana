@@ -21,9 +21,21 @@ class Desire:
     description: str
     priority: float = 0.5  # 0..1, higher = more urgent
 
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "description": self.description,
+            "priority": self.priority,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Desire":
+        return cls(data["id"], data["description"], data.get("priority", 0.5))
+
 
 class IntentionStatus(Enum):
     ACTIVE = "active"
+    SUSPENDED = "suspended"  # preempted by a more urgent goal; will resume
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     DROPPED = "dropped"
@@ -36,6 +48,19 @@ class Step:
     action: str
     args: Dict[str, Any] = field(default_factory=dict)
     rationale: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "action": self.action,
+            "args": dict(self.args),
+            "rationale": self.rationale,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Step":
+        return cls(
+            data["action"], dict(data.get("args", {})), data.get("rationale", "")
+        )
 
 
 @dataclass
@@ -52,6 +77,7 @@ class Intention:
     committed_cycle: int
     status: IntentionStatus = IntentionStatus.ACTIVE
     cursor: int = 0
+    replans: int = 0  # how many times this intention has been replanned
 
     @property
     def current_step(self) -> Optional[Step]:
@@ -77,3 +103,24 @@ class Intention:
             args = ", ".join(f"{k}={v!r}" for k, v in s.args.items())
             lines.append(f"  {marker} {s.action}({args})")
         return "\n".join(lines)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "desire": self.desire.to_dict(),
+            "plan": [s.to_dict() for s in self.plan],
+            "committed_cycle": self.committed_cycle,
+            "status": self.status.value,
+            "cursor": self.cursor,
+            "replans": self.replans,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Intention":
+        return cls(
+            desire=Desire.from_dict(data["desire"]),
+            plan=[Step.from_dict(s) for s in data["plan"]],
+            committed_cycle=data["committed_cycle"],
+            status=IntentionStatus(data.get("status", "active")),
+            cursor=data.get("cursor", 0),
+            replans=data.get("replans", 0),
+        )

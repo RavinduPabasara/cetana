@@ -15,23 +15,31 @@ prompt transcript.
     ...     return ok(f"greeted {name}")
 """
 
-from .actions import ActionRegistry, ActionResult, fail, ok
+from .actions import ActionRegistry, ActionResult, RegisteredAction, fail, ok
 from .agent import BDIAgent
-from .beliefs import Belief, BeliefStore, Source
-from .deliberation import LLM, DeliberationError, Deliberator
+from .beliefs import Belief, BeliefStore, Percept, Source
+from .deliberation import (
+    LLM,
+    OPTIONS_SCHEMA,
+    PLAN_SCHEMA,
+    DeliberationError,
+    Deliberator,
+)
 from .intentions import Desire, Intention, IntentionStatus, Step
-from .trace import CycleRecord, Trace
+from .trace import CycleRecord, Explanation, Rejection, ReplayError, Trace
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "BDIAgent",
     "ActionRegistry",
     "ActionResult",
+    "RegisteredAction",
     "ok",
     "fail",
     "Belief",
     "BeliefStore",
+    "Percept",
     "Source",
     "Desire",
     "Intention",
@@ -40,7 +48,12 @@ __all__ = [
     "Deliberator",
     "DeliberationError",
     "LLM",
+    "OPTIONS_SCHEMA",
+    "PLAN_SCHEMA",
     "Trace",
     "CycleRecord",
+    "Explanation",
+    "Rejection",
+    "ReplayError",
     "__version__",
 ]

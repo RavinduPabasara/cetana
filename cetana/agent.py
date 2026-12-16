@@ -2,29 +2,54 @@
 
 One cycle:
 
-    perceive -> revise beliefs -> (deliberate & commit if uncommitted)
-             -> execute next step -> observe -> update intention
+    perceive -> revise beliefs -> choose what to work on
+             -> safety checks -> execute next step -> observe -> update
 
 The loop is deterministic architecture code; the LLM is consulted only at
-the two marked decision points (see ``deliberation``). Commitment persists
+the marked decision points (see ``deliberation``). Commitment persists
 across cycles — an agent does not re-deliberate while an intention is
 active unless the intention fails. That persistence is what distinguishes
 a BDI agent from a prompt loop.
+
+The cycle is written once, as a generator that *asks* for the things only
+the outside world can provide (an LLM reply, an action's result, a person's
+approval). ``step`` answers those requests synchronously and ``astep``
+awaits them, so sync and async agents share exactly the same logic.
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Optional
+import inspect
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Generator,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    TypeVar,
+)
 
-from .actions import ActionRegistry, ActionResult, fail
-from .beliefs import BeliefStore, Source
+from .actions import ActionRegistry, ActionResult, RegisteredAction, fail
+from .beliefs import BeliefStore, Percept, Source
 from .deliberation import LLM, DeliberationError, Deliberator
-from .intentions import Intention, IntentionStatus
-from .trace import CycleRecord, Trace
+from .intentions import Desire, Intention, IntentionStatus, Step
+from .trace import CycleRecord, Explanation, Rejection, Trace
 
 _IDLE = "nothing to pursue; idle"
+_LIVE = (IntentionStatus.ACTIVE, IntentionStatus.SUSPENDED)
+
+T = TypeVar("T")
+Request = Tuple[Any, ...]
+Ask = Generator[Request, Any, T]
 
 Reconsider = Callable[[Intention, Dict[str, Any]], bool]
+# (step, beliefs) -> a reason to block the step, or None to allow it.
+Guard = Callable[[Step, BeliefStore], Optional[str]]
+# (step, intention) -> whether a person approves. May be async with astep.
+Approver = Callable[[Step, Intention], Any]
 
 
 class BDIAgent:
@@ -33,7 +58,8 @@ class BDIAgent:
     Args:
         goal_context: What the agent is for, shown to the LLM at every
             deliberation.
-        llm: Any callable ``(prompt: str) -> str``.
+        llm: Any callable ``(prompt) -> str | dict`` (async is fine with
+            ``astep`` / ``arun``).
         actions: The agent's capabilities.
         max_replans: How many times a failing intention may be replanned
             before it is marked failed.
@@ -42,6 +68,21 @@ class BDIAgent:
             drops the intention and deliberates afresh in the same cycle. By
             default the agent never reconsiders (a "bold" agent, in Kinny &
             Georgeff's terms) and only re-deliberates when an intention ends.
+        repair_attempts: How many times to show the LLM its own invalid
+            reply, with the reason it was rejected, and ask again.
+        guards: Functions ``(step, beliefs) -> reason | None`` checked before
+            every action. A reason blocks the step.
+        approver: ``(step, intention) -> bool``, asked before any action
+            registered with ``requires_approval=True``. Without an approver
+            such actions never run.
+        belief_decay: Factor applied to a belief's confidence per cycle of
+            age (1.0 = no decay).
+        forget_below: Beliefs whose decayed confidence drops below this are
+            forgotten.
+        on_cycle: Called with each finished ``CycleRecord``, for live
+            logging or monitoring.
+        record_llm: Keep every prompt and reply in the trace (needed for
+            ``Trace.replay_llm``). Turn off to keep traces small.
     """
 
     def __init__(
@@ -51,89 +92,320 @@ class BDIAgent:
         actions: Optional[ActionRegistry] = None,
         max_replans: int = 2,
         reconsider: Optional[Reconsider] = None,
+        *,
+        repair_attempts: int = 0,
+        guards: Sequence[Guard] = (),
+        approver: Optional[Approver] = None,
+        belief_decay: float = 1.0,
+        forget_below: float = 0.0,
+        on_cycle: Optional[Callable[[CycleRecord], None]] = None,
+        record_llm: bool = True,
     ) -> None:
         self.goal_context = goal_context
         self.actions = actions or ActionRegistry()
         self.deliberator = Deliberator(llm)
-        self.beliefs = BeliefStore()
-        self.intention: Optional[Intention] = None
+        self.beliefs = BeliefStore(decay=belief_decay, forget_below=forget_below)
+        self.intentions: List[Intention] = []  # active and suspended
+        self.desires: List[Desire] = []  # goals queued by pursue()
         self.trace = Trace()
         self.cycle = 0
         self.max_replans = max_replans
         self.reconsider = reconsider
-        self._replans_used = 0
+        self.repair_attempts = repair_attempts
+        self.guards = list(guards)
+        self.approver = approver
+        self.on_cycle = on_cycle
+        self.record_llm = record_llm
 
-    # -- construction helpers -------------------------------------------------
+    # -- state ----------------------------------------------------------------
 
-    def believe(self, key: str, value: Any) -> None:
-        """Adopt background knowledge before running."""
-        self.beliefs.adopt(key, value, Source.GIVEN, cycle=self.cycle)
+    @property
+    def intention(self) -> Optional[Intention]:
+        """The intention being worked on right now, if any. Suspended
+        intentions are in ``intentions``."""
+        return next(
+            (i for i in self.intentions if i.status is IntentionStatus.ACTIVE), None
+        )
 
-    # -- the loop -------------------------------------------------------------
+    def believe(
+        self,
+        key: str,
+        value: Any,
+        confidence: float = 1.0,
+        ttl: Optional[int] = None,
+    ) -> None:
+        """Adopt background knowledge."""
+        self.beliefs.adopt(key, value, Source.GIVEN, self.cycle, confidence, ttl)
+
+    def pursue(
+        self, description: str, priority: float = 0.5, id: Optional[str] = None
+    ) -> Desire:
+        """Give the agent an explicit goal.
+
+        Goals wait in a queue and are planned only when their turn comes, so
+        plans are made against current beliefs. A goal more urgent than the
+        current intention preempts it: the current intention is suspended,
+        not dropped, and resumes afterwards.
+        """
+        if not 0.0 <= priority <= 1.0:
+            raise ValueError(f"priority must be in [0, 1], got {priority}")
+        taken = {d.id for d in self.desires} | {i.desire.id for i in self.intentions}
+        if id is None:
+            n = len(taken) + 1
+            while f"goal{n}" in taken:
+                n += 1
+            id = f"goal{n}"
+        elif id in taken:
+            raise ValueError(f"a goal with id {id!r} is already being pursued")
+        desire = Desire(id=id, description=description, priority=priority)
+        self.desires.append(desire)
+        return desire
+
+    # -- running --------------------------------------------------------------
 
     def step(self, percepts: Optional[Dict[str, Any]] = None) -> Trace:
         """Run one full BDI cycle. Returns the trace for inspection."""
+        cycle = self._cycle(percepts)
+        try:
+            request = next(cycle)
+            while True:
+                request = cycle.send(self._answer(request))
+        except StopIteration:
+            return self.trace
+
+    async def astep(self, percepts: Optional[Dict[str, Any]] = None) -> Trace:
+        """``step`` for async LLM clients, actions and approvers. Sync ones
+        work here too."""
+        cycle = self._cycle(percepts)
+        try:
+            request = next(cycle)
+            while True:
+                request = cycle.send(await self._aanswer(request))
+        except StopIteration:
+            return self.trace
+
+    def run(
+        self, percepts: Optional[Dict[str, Any]] = None, max_cycles: int = 20
+    ) -> Trace:
+        """Cycle until every goal is resolved or nothing is worth pursuing."""
+        for i in range(max_cycles):
+            self.step(percepts if i == 0 else None)
+            if self._settled():
+                break
+        return self.trace
+
+    async def arun(
+        self, percepts: Optional[Dict[str, Any]] = None, max_cycles: int = 20
+    ) -> Trace:
+        """``run`` for async LLM clients, actions and approvers."""
+        for i in range(max_cycles):
+            await self.astep(percepts if i == 0 else None)
+            if self._settled():
+                break
+        return self.trace
+
+    def _settled(self) -> bool:
+        last = self.trace.last
+        if last is not None and last.idle:
+            return True
+        return not self.intentions and not self.desires
+
+    # -- explaining -----------------------------------------------------------
+
+    def explain(self) -> str:
+        """Why the agent did what it did — the whole cognitive history."""
+        return self.trace.explain()
+
+    def why(
+        self, action: Optional[str] = None, cycle: Optional[int] = None
+    ) -> Explanation:
+        """Why the agent took one action: the step's rationale, the intention
+        it served and why that was chosen, and what the agent believed at the
+        time. Defaults to the most recent action; see ``Trace.why``."""
+        return self.trace.why(action=action, cycle=cycle)
+
+    def why_not(self, option: str) -> Rejection:
+        """Why an option the agent considered was passed over; see
+        ``Trace.why_not``."""
+        return self.trace.why_not(option)
+
+    # -- saving and restoring -------------------------------------------------
+
+    def snapshot(self) -> Dict[str, Any]:
+        """The agent's whole mental state as plain data: beliefs, queued
+        goals, intentions, and the trace. It is JSON-serialisable as long as
+        your belief values and observations are."""
+        return {
+            "goal_context": self.goal_context,
+            "cycle": self.cycle,
+            "max_replans": self.max_replans,
+            "beliefs": self.beliefs.to_dict(),
+            "desires": [d.to_dict() for d in self.desires],
+            "intentions": [i.to_dict() for i in self.intentions],
+            "trace": self.trace.to_dict(),
+        }
+
+    @classmethod
+    def restore(
+        cls,
+        snapshot: Dict[str, Any],
+        llm: LLM,
+        actions: Optional[ActionRegistry] = None,
+        **options: Any,
+    ) -> "BDIAgent":
+        """Rebuild an agent from ``snapshot()`` and carry on where it stopped.
+
+        The LLM, actions and any hooks are code, not state, so they are
+        passed in again. Raises ``ValueError`` if a saved plan needs an
+        action that ``actions`` no longer has.
+        """
+        options.setdefault("max_replans", snapshot.get("max_replans", 2))
+        agent = cls(snapshot["goal_context"], llm, actions, **options)
+        agent.cycle = snapshot.get("cycle", 0)
+        agent.beliefs = BeliefStore.from_dict(snapshot.get("beliefs", {}))
+        agent.desires = [Desire.from_dict(d) for d in snapshot.get("desires", [])]
+        agent.intentions = [
+            Intention.from_dict(i) for i in snapshot.get("intentions", [])
+        ]
+        agent.trace = Trace.from_dict(snapshot.get("trace", []))
+        missing = sorted(
+            {
+                s.action
+                for i in agent.intentions
+                for s in i.plan[i.cursor :]
+                if s.action not in agent.actions
+            }
+        )
+        if missing:
+            raise ValueError(
+                f"the saved plans need actions that are not registered: {missing}"
+            )
+        return agent
+
+    # -- answering the cycle's requests ---------------------------------------
+
+    def _answer(self, request: Request) -> Any:
+        kind = request[0]
+        if kind == "llm":
+            reply = self.deliberator.llm(request[1])
+            if inspect.isawaitable(reply):
+                _discard(reply)
+                raise TypeError("the LLM is async: use astep() / arun()")
+            return reply
+        if kind == "approve":
+            assert self.approver is not None
+            verdict = self.approver(request[1], request[2])
+            if inspect.isawaitable(verdict):
+                _discard(verdict)
+                raise TypeError("the approver is async: use astep() / arun()")
+            return bool(verdict)
+        action, args = request[1], request[2]
+        try:
+            result = action(**args)
+        except Exception as e:
+            return fail(f"{type(e).__name__}: {e}")
+        if inspect.isawaitable(result):
+            _discard(result)
+            return fail(
+                f"action {action.name!r} is async: run the agent with "
+                "astep() / arun()"
+            )
+        return _as_result(action.name, result)
+
+    async def _aanswer(self, request: Request) -> Any:
+        kind = request[0]
+        if kind == "llm":
+            reply = self.deliberator.llm(request[1])
+            return await reply if inspect.isawaitable(reply) else reply
+        if kind == "approve":
+            assert self.approver is not None
+            verdict = self.approver(request[1], request[2])
+            return bool(await verdict if inspect.isawaitable(verdict) else verdict)
+        action, args = request[1], request[2]
+        try:
+            result = action(**args)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception as e:
+            return fail(f"{type(e).__name__}: {e}")
+        return _as_result(action.name, result)
+
+    # -- the cycle ------------------------------------------------------------
+
+    def _cycle(self, percepts: Optional[Dict[str, Any]]) -> Ask[None]:
         self.cycle += 1
         record = self.trace.start_cycle(self.cycle)
+        try:
+            yield from self._think_and_act(record, percepts or {})
+        finally:
+            if self.on_cycle is not None:
+                self.on_cycle(record)
 
-        # 1. Perceive: incoming percepts become beliefs.
-        for key, value in (percepts or {}).items():
-            self.beliefs.adopt(key, value, Source.PERCEPT, self.cycle)
-            record.beliefs_changed.append(key)
-        record.percepts = dict(percepts or {})
+    def _think_and_act(
+        self, record: CycleRecord, percepts: Dict[str, Any]
+    ) -> Ask[None]:
+        # 1. Forget what has expired, then take in the new percepts.
+        for gone in self.beliefs.expire(self.cycle):
+            record.beliefs_expired.append(gone.key)
+        plain: Dict[str, Any] = {}
+        for key, raw in percepts.items():
+            p = raw if isinstance(raw, Percept) else Percept(raw)
+            plain[key] = p.value
+            held = self.beliefs.adopt(
+                key, p.value, Source.PERCEPT, self.cycle, p.confidence, p.ttl
+            )
+            if held.cycle == self.cycle and held.source is Source.PERCEPT:
+                record.beliefs_changed.append(key)
+            else:
+                record.add_note(
+                    f"kept belief {key}={held.value!r}: the new report "
+                    f"(confidence {p.confidence}) is weaker"
+                )
+        record.percepts = plain
 
         # 2. Optionally reconsider the current commitment in light of percepts.
+        current = self.intention
         if (
             percepts
             and self.reconsider is not None
-            and self.intention is not None
-            and self.reconsider(self.intention, dict(percepts))
+            and current is not None
+            and self.reconsider(current, dict(plain))
         ):
-            dropped = self.intention.desire.description
-            self._finish(IntentionStatus.DROPPED, record)
+            dropped = current.desire.description
+            self._finish(current, IntentionStatus.DROPPED, record)
             record.add_note(f"reconsidered after new percepts; dropped: {dropped}")
 
-        # 3. Deliberate only when uncommitted.
-        if (
-            self.intention is None
-            or self.intention.status is not IntentionStatus.ACTIVE
-        ):
-            try:
-                options, chosen, reason = self.deliberator.deliberate(
-                    self.goal_context, self.beliefs, self.actions
-                )
-            except DeliberationError as e:
-                record.add_note(f"deliberation error: {e}")
-                raise
-            record.options = [f"{d.id}: {d.description}" for d in options]
-            record.deliberation_reason = reason
-            if chosen is None:
-                record.add_note(_IDLE)
-                return self.trace
-            try:
-                steps, plan_reason = self.deliberator.plan(
-                    chosen, self.beliefs, self.actions, context=self.goal_context
-                )
-            except DeliberationError as e:
-                record.chosen = chosen.description
-                record.add_note(f"planning error: {e}")
-                raise
-            self.intention = Intention(
-                desire=chosen, plan=steps, committed_cycle=self.cycle
-            )
-            self._replans_used = 0
-            record.chosen = chosen.description
-            record.plan = [s.action for s in steps]
-            record.add_note(plan_reason)
+        # 3. Decide what to work on. The LLM is consulted only if the agent
+        #    is not already committed.
+        intention = yield from self._select(record)
+        if intention is None:
+            return
 
         # 4. Execute the next step of the committed intention.
-        step = self.intention.current_step
+        step = intention.current_step
         if step is None:
-            self._finish(IntentionStatus.SUCCEEDED, record)
-            return self.trace
-
-        result = self._execute(step.action, step.args)
+            self._finish(intention, IntentionStatus.SUCCEEDED, record)
+            return
+        action = self.actions[step.action]
+        record.action = step.action
+        record.args = dict(step.args)
+        record.rationale = step.rationale
+        record.intention = intention.desire.description
+        record.committed_cycle = intention.committed_cycle
+        record.beliefs = self.beliefs.as_dict()  # what it believed when it acted
         record.executed = f"{step.action}({step.args})"
+
+        blocked = self._blocked(step, action)
+        if blocked is None and action.requires_approval:
+            if self.approver is None:
+                blocked = "needs approval, and the agent has no approver"
+            elif not (yield ("approve", step, intention)):
+                blocked = "approval denied"
+        if blocked is not None:
+            record.blocked = blocked
+            result = fail(f"blocked: {blocked}")
+        else:
+            result = yield ("act", action, step.args)
         record.result_ok = result.ok
         record.observation = result.observation
 
@@ -145,88 +417,188 @@ class BDIAgent:
 
         # 6. Update the intention.
         if result.ok:
-            self.intention.advance()
-            if self.intention.done:
-                self._finish(IntentionStatus.SUCCEEDED, record)
+            intention.advance()
+            if intention.done:
+                self._finish(intention, IntentionStatus.SUCCEEDED, record)
         else:
-            self._handle_failure(step, result.observation, record)
+            yield from self._handle_failure(intention, step, result.observation, record)
 
-        return self.trace
+    def _select(self, record: CycleRecord) -> Ask[Optional[Intention]]:
+        """Pick the intention to work on this cycle: the most urgent of the
+        live intentions and the queued goals. With neither, deliberate."""
+        current = self.intention
+        live = [i for i in self.intentions if i.status in _LIVE]
+        # max() keeps the first of equals: the active intention, then the
+        # longest-suspended one. Equal urgency never preempts.
+        ordered = ([current] if current else []) + [i for i in live if i is not current]
+        top = max(ordered, key=lambda i: i.desire.priority, default=None)
+        queued = max(self.desires, key=lambda d: d.priority, default=None)
 
-    def run(
-        self, percepts: Optional[Dict[str, Any]] = None, max_cycles: int = 20
-    ) -> Trace:
-        """Cycle until the current intention resolves or nothing is pursued."""
-        first = True
-        for _ in range(max_cycles):
-            self.step(percepts if first else None)
-            first = False
-            last = self.trace.last
-            if last is not None and last.note.endswith(_IDLE):
-                break
-            if self.intention is None:
-                break
-        return self.trace
+        if queued is not None and (
+            top is None or queued.priority > top.desire.priority
+        ):
+            self.desires.remove(queued)
+            record.chosen = queued.description
+            record.chosen_id = queued.id
+            record.deliberation_reason = f"pursued goal, priority {queued.priority}"
+            try:
+                intention = yield from self._commit(queued, record)
+            except DeliberationError:
+                self.desires.insert(0, queued)  # the goal is not lost
+                raise
+            if current is not None:
+                current.status = IntentionStatus.SUSPENDED
+                record.add_note(f"preempted: {current.desire.description}")
+            return intention
 
-    # -- internals ------------------------------------------------------------
+        if top is not None:
+            if top.status is IntentionStatus.SUSPENDED:
+                top.status = IntentionStatus.ACTIVE
+                record.add_note(f"resumed: {top.desire.description}")
+            return top
 
-    def _execute(self, name: str, args: Dict[str, Any]) -> ActionResult:
-        """Run an action. An exception, or a return value that is not an
-        ActionResult, is a failed step (and so triggers a replan), not a
-        crash of the whole agent."""
         try:
-            result = self.actions[name](**args)
-        except Exception as e:
-            return fail(f"{type(e).__name__}: {e}")
-        if not isinstance(result, ActionResult):
-            return fail(
-                f"action {name!r} returned {type(result).__name__}, not an "
-                "ActionResult; return ok(...) or fail(...)"
+            options, chosen, reason = yield from self._ask(
+                record,
+                "deliberate",
+                self.deliberator.options_prompt(
+                    self.goal_context, self.beliefs, self.actions, self.cycle
+                ),
+                self.deliberator.parse_options,
             )
-        return result
+        except DeliberationError as e:
+            record.add_note(f"deliberation error: {e}")
+            raise
+        record.options = [f"{d.id}: {d.description}" for d in options]
+        record.considered = [d.to_dict() for d in options]
+        record.deliberation_reason = reason
+        if chosen is None:
+            record.idle = True
+            record.add_note(_IDLE)
+            return None
+        record.chosen = chosen.description
+        record.chosen_id = chosen.id
+        return (yield from self._commit(chosen, record))
 
-    def _handle_failure(self, step: Any, observation: Any, record: CycleRecord) -> None:
-        intention = self.intention
-        assert intention is not None
-        if self._replans_used >= self.max_replans:
-            self._finish(IntentionStatus.FAILED, record)
-            return
-        self._replans_used += 1
+    def _commit(self, desire: Desire, record: CycleRecord) -> Ask[Intention]:
+        """Plan ``desire`` and commit to it."""
+        actions = self.actions
         try:
-            revised, reason = self.deliberator.replan(
-                intention.desire,
-                step,
-                observation,
-                self.beliefs,
-                self.actions,
-                context=self.goal_context,
+            steps, plan_reason = yield from self._ask(
+                record,
+                "plan",
+                self.deliberator.plan_prompt(
+                    desire, self.beliefs, actions, self.goal_context, self.cycle
+                ),
+                lambda reply: self.deliberator.parse_plan(reply, actions),
+            )
+        except DeliberationError as e:
+            record.add_note(f"planning error: {e}")
+            raise
+        intention = Intention(desire=desire, plan=steps, committed_cycle=self.cycle)
+        self.intentions.append(intention)
+        record.plan = [s.action for s in steps]
+        record.add_note(plan_reason)
+        return intention
+
+    def _ask(
+        self,
+        record: CycleRecord,
+        purpose: str,
+        prompt: str,
+        parse: Callable[[Any], T],
+    ) -> Ask[T]:
+        """Ask the LLM and validate the reply. An invalid reply is shown back
+        to the LLM with the reason, up to ``repair_attempts`` times."""
+        attempt = prompt
+        for tries_left in range(self.repair_attempts, -1, -1):
+            reply = yield ("llm", attempt)
+            if self.record_llm:
+                record.llm_calls.append(
+                    {"purpose": purpose, "prompt": attempt, "response": reply}
+                )
+            try:
+                return parse(reply)
+            except DeliberationError as e:
+                if not tries_left:
+                    raise
+                record.add_note(f"asked the LLM to repair its {purpose} reply: {e}")
+                attempt = self.deliberator.repair_prompt(prompt, reply, e)
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _blocked(self, step: Step, action: RegisteredAction) -> Optional[str]:
+        """Why the architecture refuses to run ``step``, or None."""
+        for guard in self.guards:
+            reason = guard(step, self.beliefs)
+            if reason:
+                return str(reason)
+        return action.check_precondition(self.beliefs)
+
+    def _handle_failure(
+        self,
+        intention: Intention,
+        step: Step,
+        observation: Any,
+        record: CycleRecord,
+    ) -> Ask[None]:
+        if intention.replans >= self.max_replans:
+            self._finish(intention, IntentionStatus.FAILED, record)
+            return
+        intention.replans += 1
+        actions = self.actions
+        try:
+            revised, reason = yield from self._ask(
+                record,
+                "replan",
+                self.deliberator.replan_prompt(
+                    intention.desire,
+                    step,
+                    observation,
+                    self.beliefs,
+                    actions,
+                    self.goal_context,
+                    self.cycle,
+                ),
+                lambda reply: self.deliberator.parse_replan(reply, actions),
             )
         except DeliberationError as e:
             record.add_note(f"replan error: {e}")
-            self._finish(IntentionStatus.FAILED, record)
+            self._finish(intention, IntentionStatus.FAILED, record)
             return
         if revised is None:
             record.add_note(f"gave up: {reason}")
-            self._finish(IntentionStatus.DROPPED, record)
+            self._finish(intention, IntentionStatus.DROPPED, record)
             return
         intention.advance()  # move past the failed step
         intention.replace_remaining(revised)
         record.add_note(f"replanned: {reason}")
         record.plan = [s.action for s in revised]
 
-    def _finish(self, status: IntentionStatus, record: CycleRecord) -> None:
-        assert self.intention is not None
-        self.intention.status = status
+    def _finish(
+        self, intention: Intention, status: IntentionStatus, record: CycleRecord
+    ) -> None:
+        intention.status = status
         record.intention_status = status.value
         if status is IntentionStatus.SUCCEEDED:
             self.beliefs.adopt(
-                f"achieved.{self.intention.desire.id}",
-                True,
-                Source.INFERENCE,
-                self.cycle,
+                f"achieved.{intention.desire.id}", True, Source.INFERENCE, self.cycle
             )
-        self.intention = None
+        self.intentions.remove(intention)
 
-    def explain(self) -> str:
-        """Why the agent did what it did — the whole cognitive history."""
-        return self.trace.explain()
+
+def _as_result(name: str, result: Any) -> ActionResult:
+    """A return value that is not an ActionResult is a failed step (and so
+    triggers a replan), not a crash of the whole agent."""
+    if isinstance(result, ActionResult):
+        return result
+    return fail(
+        f"action {name!r} returned {type(result).__name__}, not an "
+        "ActionResult; return ok(...) or fail(...)"
+    )
+
+
+def _discard(awaitable: Any) -> None:
+    """Close a coroutine we are not going to await, so Python does not warn."""
+    close = getattr(awaitable, "close", None)
+    if close is not None:
+        close()

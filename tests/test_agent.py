@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from cetana import ActionRegistry, BDIAgent, fail, ok
+from cetana import ActionRegistry, BDIAgent, DeliberationError, fail, ok
 
 
 class ScriptedLLM:
@@ -399,3 +399,133 @@ class TestReconsideration:
         )
         agent.run()
         assert calls == []
+
+
+class TestWhy:
+    def run_kitchen(self):
+        actions, _ = make_kitchen()
+        agent = BDIAgent(
+            "Feed the household", ScriptedLLM(DELIBERATE_COOK, PLAN_COOK), actions
+        )
+        agent.believe("rice_available", True)
+        agent.run(percepts={"time": "evening"})
+        return agent
+
+    def test_why_defaults_to_the_most_recent_action(self):
+        why = self.run_kitchen().why()
+
+        assert why.action == "add_rice"
+        assert why.args == {"cups": 2}
+        assert why.rationale == "two people"
+        assert why.intention == "Cook rice for dinner"
+        assert why.committed_cycle == 1
+        assert why.commitment_reason == "dinner time and rice is available"
+        assert why.ok is True
+        assert why.observation == "added 2 cups"
+
+    def test_why_by_action_name_and_by_cycle(self):
+        agent = self.run_kitchen()
+
+        assert agent.why("boil_water").cycle == 1
+        assert agent.why(cycle=2).action == "add_rice"
+
+    def test_why_reports_beliefs_held_when_the_action_ran(self):
+        agent = self.run_kitchen()
+
+        first, second = agent.why(cycle=1), agent.why(cycle=2)
+        assert first.beliefs == {"rice_available": True, "time": "evening"}
+        # the first step's observation is a belief by the time the second runs
+        assert second.beliefs["last_result.boil_water"] == "water boiling"
+        assert "last_result.boil_water" not in first.beliefs
+
+    def test_why_explains_a_failed_action(self):
+        actions, _ = make_kitchen()
+        plan = json.dumps({"plan": [{"action": "burn_toast", "rationale": "hungry"}]})
+        give_up = json.dumps({"plan": None, "reason": "no toaster"})
+        agent = BDIAgent("Eat", ScriptedLLM(DELIBERATE_COOK, plan, give_up), actions)
+        agent.run()
+
+        why = agent.why("burn_toast")
+        assert why.ok is False
+        assert why.observation == "the toast is on fire"
+        assert "[FAILED]" in str(why)
+
+    def test_why_renders_as_readable_text(self):
+        text = str(self.run_kitchen().why("add_rice"))
+
+        assert text.splitlines()[0] == "cycle 2: add_rice(cups=2) [ok]"
+        assert "because: two people" in text
+        assert "serving: Cook rice for dinner (committed in cycle 1" in text
+        assert "believing: " in text and "rice_available=True" in text
+
+    @pytest.mark.parametrize("query", [{"action": "nap"}, {"cycle": 99}, {}])
+    def test_why_raises_lookup_error_when_nothing_matches(self, query):
+        agent = BDIAgent("Idle", ScriptedLLM(), ActionRegistry())
+        if query:
+            agent = self.run_kitchen()
+
+        with pytest.raises(LookupError):
+            agent.why(**query)
+
+    def test_explain_includes_step_rationale(self):
+        assert "because: need boiling water" in self.run_kitchen().explain()
+
+
+class TestTraceExport:
+    def test_to_dict_has_one_entry_per_cycle(self):
+        actions, _ = make_kitchen()
+        agent = BDIAgent(
+            "Feed the household", ScriptedLLM(DELIBERATE_COOK, PLAN_COOK), actions
+        )
+        data = agent.run().to_dict()
+
+        assert [d["cycle"] for d in data] == [1, 2]
+        assert data[0]["action"] == "boil_water"
+        assert data[0]["plan"] == ["boil_water", "add_rice"]
+        assert data[1]["intention_status"] == "succeeded"
+
+    def test_to_json_round_trips(self):
+        actions, _ = make_kitchen()
+        agent = BDIAgent(
+            "Feed the household", ScriptedLLM(DELIBERATE_COOK, PLAN_COOK), actions
+        )
+        trace = agent.run()
+
+        assert json.loads(trace.to_json()) == trace.to_dict()
+
+    def test_to_json_survives_unserialisable_observations(self):
+        import threading
+
+        actions = ActionRegistry()
+        marker = threading.Lock()  # neither JSON-serialisable nor copyable
+        actions.add("probe", "Return something JSON cannot hold", lambda: ok(marker))
+        plan = json.dumps({"plan": [{"action": "probe"}]})
+        agent = BDIAgent("Probe", ScriptedLLM(DELIBERATE_COOK, plan), actions)
+
+        data = json.loads(agent.run().to_json())
+
+        assert data[0]["observation"] == repr(marker)
+
+
+class TestChosenOption:
+    def test_choosing_an_unproposed_option_is_an_error_not_idleness(self):
+        response = json.dumps(
+            {
+                "options": [{"id": "cook", "description": "Cook rice"}],
+                "chosen": "order_pizza",
+                "reason": "hungry",
+            }
+        )
+        agent = BDIAgent("Eat", ScriptedLLM(response), ActionRegistry())
+
+        with pytest.raises(DeliberationError, match="order_pizza"):
+            agent.step()
+
+    def test_idle_cycle_is_flagged_on_the_record(self):
+        nothing = json.dumps({"options": [], "chosen": None, "reason": "all done"})
+        agent = BDIAgent("Rest", ScriptedLLM(nothing), ActionRegistry())
+
+        trace = agent.run()
+
+        assert len(trace.records) == 1
+        assert trace.last.idle is True

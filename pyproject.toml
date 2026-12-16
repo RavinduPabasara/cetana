@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cetana"
-version = "0.2.0"
+version = "0.3.0"
 description = "Auditable BDI (belief-desire-intention) agents with LLM deliberation — explicit beliefs, committed intentions, and a trace that answers 'why'"
 readme = "README.md"
 license = "MIT"
@@ -40,6 +40,7 @@ Repository = "https://github.com/RavinduPabasara/cetana"
 "Bug Tracker" = "https://github.com/RavinduPabasara/cetana/issues"
 
 [project.optional-dependencies]
+anthropic = ["anthropic"]
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
@@ -65,3 +66,7 @@ target-version = ["py310"]
 python_version = "3.10"
 warn_return_any = true
 warn_unused_configs = true
+
+[[tool.mypy.overrides]]
+module = "anthropic.*"
+ignore_missing_imports = true
