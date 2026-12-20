@@ -273,7 +273,8 @@ you can test, rather than something the LLM is asked every cycle.
 |---|---|
 | An action raises, or returns something other than `ok()` / `fail()` | The step fails with the error as its observation, and the agent replans |
 | A plan names an unknown action, or arguments the action doesn't accept | `DeliberationError` (while replanning: the intention fails) |
-| The LLM's reply is not a JSON object of the expected shape | `DeliberationError` |
+| The LLM's reply is not a JSON object of the expected shape, or gives a priority outside 0–1 | `DeliberationError` |
+| The LLM call itself raises (a timeout, a rate limit) | The error reaches you; goals and intentions are kept, so you can call `step()` again |
 | The LLM "chooses" an option it never proposed | `DeliberationError` (it is not treated as choosing to idle) |
 | A guard, precondition or approver blocks a step | The step fails with `blocked: <reason>`, and the agent replans |
 | The replanner gives up, or returns an empty plan | The intention is dropped, never marked achieved |
@@ -298,7 +299,7 @@ This library's own test suite works exactly this way.
 
 ## Status & roadmap
 
-0.3.0. The core loop, safety checks, goal scheduling, belief confidence,
+0.3.1. The core loop, safety checks, goal scheduling, belief confidence,
 explanations, replay, persistence and async are implemented and covered by
 the test suite (which runs entirely on scripted LLMs). It is still a young
 library: the API may change before 1.0, and it has not yet been proven in

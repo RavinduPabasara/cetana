@@ -36,7 +36,7 @@ from .actions import ActionRegistry, ActionResult, RegisteredAction, fail
 from .beliefs import BeliefStore, Percept, Source
 from .deliberation import LLM, DeliberationError, Deliberator
 from .intentions import Desire, Intention, IntentionStatus, Step
-from .trace import CycleRecord, Explanation, Rejection, Trace
+from .trace import CycleRecord, Explanation, Rejection, Trace, frozen
 
 _IDLE = "nothing to pursue; idle"
 _LIVE = (IntentionStatus.ACTIVE, IntentionStatus.SUSPENDED)
@@ -102,7 +102,9 @@ class BDIAgent:
         record_llm: bool = True,
     ) -> None:
         self.goal_context = goal_context
-        self.actions = actions or ActionRegistry()
+        # Not ``actions or ...``: an empty registry is falsy, but the caller may
+        # still be about to register actions in it.
+        self.actions = actions if actions is not None else ActionRegistry()
         self.deliberator = Deliberator(llm)
         self.beliefs = BeliefStore(decay=belief_decay, forget_below=forget_below)
         self.intentions: List[Intention] = []  # active and suspended
@@ -361,7 +363,7 @@ class BDIAgent:
                     f"kept belief {key}={held.value!r}: the new report "
                     f"(confidence {p.confidence}) is weaker"
                 )
-        record.percepts = plain
+        record.percepts = {k: frozen(v) for k, v in plain.items()}
 
         # 2. Optionally reconsider the current commitment in light of percepts.
         current = self.intention
@@ -388,11 +390,12 @@ class BDIAgent:
             return
         action = self.actions[step.action]
         record.action = step.action
-        record.args = dict(step.args)
+        record.args = frozen(step.args)
         record.rationale = step.rationale
         record.intention = intention.desire.description
         record.committed_cycle = intention.committed_cycle
-        record.beliefs = self.beliefs.as_dict()  # what it believed when it acted
+        # What it believed when it acted.
+        record.beliefs = {k: frozen(v) for k, v in self.beliefs.as_dict().items()}
         record.executed = f"{step.action}({step.args})"
 
         blocked = self._blocked(step, action)
@@ -405,9 +408,10 @@ class BDIAgent:
             record.blocked = blocked
             result = fail(f"blocked: {blocked}")
         else:
-            result = yield ("act", action, step.args)
+            # The action gets its own copy, so it cannot rewrite the plan.
+            result = yield ("act", action, frozen(step.args))
         record.result_ok = result.ok
-        record.observation = result.observation
+        record.observation = frozen(result.observation)
 
         # 5. Observation becomes a belief either way.
         self.beliefs.adopt(
@@ -437,15 +441,13 @@ class BDIAgent:
         if queued is not None and (
             top is None or queued.priority > top.desire.priority
         ):
-            self.desires.remove(queued)
             record.chosen = queued.description
             record.chosen_id = queued.id
             record.deliberation_reason = f"pursued goal, priority {queued.priority}"
-            try:
-                intention = yield from self._commit(queued, record)
-            except DeliberationError:
-                self.desires.insert(0, queued)  # the goal is not lost
-                raise
+            intention = yield from self._commit(queued, record)
+            # Only now: whatever goes wrong while planning (a bad reply, a
+            # network error, a cancelled task), the goal stays queued.
+            self.desires.remove(queued)
             if current is not None:
                 current.status = IntentionStatus.SUSPENDED
                 record.add_note(f"preempted: {current.desire.description}")
@@ -521,7 +523,11 @@ class BDIAgent:
             reply = yield ("llm", attempt)
             if self.record_llm:
                 record.llm_calls.append(
-                    {"purpose": purpose, "prompt": attempt, "response": reply}
+                    {
+                        "purpose": purpose,
+                        "prompt": attempt,
+                        "response": frozen(reply),
+                    }
                 )
             try:
                 return parse(reply)

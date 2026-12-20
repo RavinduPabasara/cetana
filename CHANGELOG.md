@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.1
+
+### Fixed
+- A goal queued with `pursue()` was lost if the LLM call failed (a timeout, a
+  rate limit, a cancelled task) while the goal was being planned.
+- A valid JSON reply with a Markdown code fence inside one of its strings was
+  misread, and could make the agent go idle without an error. A truncated
+  reply could do the same; it now raises `DeliberationError`.
+- The LLM could give an option a priority above 1, which no goal passed to
+  `pursue()` could preempt. Priorities outside 0-1 now raise
+  `DeliberationError`.
+- The trace shared objects with the running agent, so an action that later
+  changed a list it had returned also changed the recorded history. The trace
+  now keeps copies (values that cannot be copied are still shared).
+- An empty `ActionRegistry` passed to `BDIAgent` was silently replaced, so
+  actions registered in it afterwards were never seen.
+
+### Changed
+- The deliberation prompt states the priority range. Traces recorded with
+  0.3.0 therefore need `replay_llm(strict=False)`.
+
 ## 0.3.0
 
 ### Added

@@ -15,6 +15,7 @@ and the exact prompts and replies exchanged with the LLM.
 
 from __future__ import annotations
 
+import copy
 import json
 from dataclasses import dataclass, field, fields
 from typing import Any, Callable, Dict, List, Optional
@@ -22,6 +23,16 @@ from typing import Any, Callable, Dict, List, Optional
 
 class ReplayError(LookupError):
     """A replayed run asked the LLM something the recording does not hold."""
+
+
+def frozen(value: Any) -> Any:
+    """A copy of ``value`` for the record, so that changing the original later
+    cannot rewrite history. A value that cannot be copied (a lock, an open
+    file) is recorded as it is."""
+    try:
+        return copy.deepcopy(value)
+    except Exception:
+        return value
 
 
 @dataclass

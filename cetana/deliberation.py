@@ -21,6 +21,7 @@ stub function works for tests and any client works in production.
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -47,7 +48,7 @@ OPTIONS_SCHEMA: Dict[str, Any] = {
                 "properties": {
                     "id": {"type": "string"},
                     "description": {"type": "string"},
-                    "priority": {"type": "number"},
+                    "priority": {"type": "number", "description": "from 0 to 1"},
                 },
                 "required": ["id", "description"],
             },
@@ -79,35 +80,50 @@ PLAN_SCHEMA: Dict[str, Any] = {
 }
 
 
-def _extract_json(response: Any) -> Dict[str, Any]:
+def _extract_json(response: Any, *keys: str) -> Dict[str, Any]:
     """Turn an LLM response into a dict: either it already is one, or it is
     text containing a JSON object (optionally in a code fence, optionally
-    surrounded by prose)."""
+    surrounded by prose).
+
+    Only objects with at least one of ``keys`` count as the answer. That skips
+    unrelated JSON in the prose, and stops a truncated reply from being
+    mistaken for one of the smaller objects inside it.
+    """
     if isinstance(response, Mapping):
         return dict(response)
     if not isinstance(response, str):
         raise DeliberationError(
             f"LLM must return text or a dict, got {type(response).__name__}"
         )
-    text = response
-    fenced = re.search(r"```(?:json)?\s*(.+?)```", text, re.DOTALL)
-    if fenced:
-        text = fenced.group(1)
     decoder = json.JSONDecoder()
     first_error: Optional[json.JSONDecodeError] = None
-    for match in re.finditer(r"\{", text):
+    answer: Optional[Dict[str, Any]] = None
+    start = response.find("{")
+    while start != -1:
         try:
-            obj, _ = decoder.raw_decode(text[match.start() :])
+            obj, end = decoder.raw_decode(response, start)
         except json.JSONDecodeError as e:
             first_error = first_error or e
+            start = response.find("{", start + 1)
             continue
-        if isinstance(obj, dict):
-            return obj
+        if any(key in obj for key in keys):
+            # An object that opens a code fence is the answer; failing that,
+            # the first one is. Fences *inside* an object are never looked at,
+            # because the scan resumes after the object's end.
+            if re.search(r"```(?:json)?\s*$", response[:start]):
+                return dict(obj)
+            answer = answer or obj
+        start = response.find("{", end)
+    if answer is not None:
+        return answer
     if first_error is not None:
         raise DeliberationError(
             f"invalid JSON in LLM response: {first_error}"
         ) from first_error
-    raise DeliberationError(f"no JSON object found in LLM response: {text[:200]!r}")
+    raise DeliberationError(
+        f"no JSON object with {' or '.join(map(repr, keys))} found in LLM "
+        f"response: {response[:200]!r}"
+    )
 
 
 def _parse_options(raw: Any) -> List[Desire]:
@@ -123,6 +139,12 @@ def _parse_options(raw: Any) -> List[Desire]:
             raise DeliberationError(
                 f"option priority must be a number, got {o.get('priority')!r}"
             ) from None
+        if not 0.0 <= priority <= 1.0:  # also false for NaN
+            # The same range pursue() accepts. Beyond it, an option could
+            # never be preempted by the caller's own goals.
+            raise DeliberationError(
+                f"option priority must be between 0 and 1, got {priority}"
+            )
         options.append(
             Desire(
                 id=str(o.get("id", f"opt{i}")),
@@ -146,7 +168,8 @@ Available actions:
 {actions}
 
 Propose up to {max_options} candidate goals (desires) the agent could pursue
-right now, then choose the single best one to commit to. Respond with JSON:
+right now, then choose the single best one to commit to. Each priority is a
+number from 0 to 1, higher meaning more urgent. Respond with JSON:
 
 {{"options": [{{"id": "short_id", "description": "...", "priority": 0.0}}],
  "chosen": "short_id",
@@ -246,7 +269,7 @@ class Deliberator:
 
     @staticmethod
     def parse_options(response: Any) -> Tuple[List[Desire], Optional[Desire], str]:
-        data = _extract_json(response)
+        data = _extract_json(response, "options", "chosen")
         options = _parse_options(data.get("options") or [])
         chosen_id = data.get("chosen")
         chosen = next((d for d in options if d.id == chosen_id), None)
@@ -288,7 +311,7 @@ class Deliberator:
     def parse_plan(
         self, response: Any, actions: ActionRegistry
     ) -> Tuple[List[Step], str]:
-        data = _extract_json(response)
+        data = _extract_json(response, "plan")
         steps = self._parse_steps(data.get("plan"), actions)
         if not steps:
             raise DeliberationError("planner returned an empty plan")
@@ -333,7 +356,7 @@ class Deliberator:
         An empty plan also counts as giving up: the failed step's work is
         still undone, so there is nothing that could make the goal succeed.
         """
-        data = _extract_json(response)
+        data = _extract_json(response, "plan")
         reason = str(data.get("reason", ""))
         steps = self._parse_steps(data.get("plan"), actions)
         if not steps:
@@ -388,6 +411,10 @@ class Deliberator:
                     f"plan calls {name} with bad arguments: {problem}"
                 )
             steps.append(
-                Step(action=name, args=args, rationale=str(s.get("rationale", "")))
+                Step(
+                    action=name,
+                    args=copy.deepcopy(args),  # never share the LLM's own reply
+                    rationale=str(s.get("rationale", "")),
+                )
             )
         return steps

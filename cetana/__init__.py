@@ -28,7 +28,7 @@ from .deliberation import (
 from .intentions import Desire, Intention, IntentionStatus, Step
 from .trace import CycleRecord, Explanation, Rejection, ReplayError, Trace
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "BDIAgent",
