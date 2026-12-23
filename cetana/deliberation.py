@@ -24,7 +24,7 @@ from __future__ import annotations
 import copy
 import json
 import re
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .actions import ActionRegistry
 from .beliefs import BeliefStore
@@ -150,6 +150,7 @@ def _parse_options(raw: Any) -> List[Desire]:
                 id=str(o.get("id", f"opt{i}")),
                 description=str(o.get("description", "")),
                 priority=priority,
+                proposed=True,
             )
         )
     return options
@@ -209,7 +210,11 @@ The agent's overall goal context:
 
 Committed goal: {desire}
 
-Failed step: {failed_step} — observation: {observation}
+Steps already taken for this goal, oldest first (do not repeat one that
+succeeded unless the goal needs it done again):
+{taken}
+
+Failed step: {failed_step} — observation: {observation!r}
 
 Current beliefs:
 {beliefs}
@@ -236,6 +241,23 @@ Previous reply:
 
 Reply again with only the corrected JSON object.
 """
+
+
+def _render_taken(taken: Sequence[Mapping[str, Any]], limit: int = 200) -> str:
+    if not taken:
+        return "(none)"
+    lines = []
+    for t in taken:
+        args = ", ".join(f"{k}={v!r}" for k, v in dict(t.get("args") or {}).items())
+        observed = repr(t.get("observation"))
+        if len(observed) > limit:
+            observed = observed[:limit] + "..."
+        status = "ok" if t.get("ok") else "FAILED"
+        lines.append(
+            f"- cycle {t.get('cycle')}: {t.get('action')}({args}) -> {status}: "
+            f"{observed}"
+        )
+    return "\n".join(lines)
 
 
 class Deliberator:
@@ -338,8 +360,12 @@ class Deliberator:
         actions: ActionRegistry,
         context: str = "",
         cycle: Optional[int] = None,
+        taken: Sequence[Mapping[str, Any]] = (),
     ) -> str:
+        """``taken`` is ``Intention.taken``: the steps already executed or
+        blocked for this goal, so the replanner does not repeat them."""
         return REPLAN_PROMPT.format(
+            taken=_render_taken(taken),
             context=context,
             desire=desire.description,
             failed_step=f"{failed_step.action}({failed_step.args})",

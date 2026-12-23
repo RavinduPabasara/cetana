@@ -20,17 +20,26 @@ class Desire:
     id: str
     description: str
     priority: float = 0.5  # 0..1, higher = more urgent
+    # Proposed by the LLM rather than given with pursue(). Its id is the LLM's
+    # choice, so achieving it is recorded apart from goals you pursue.
+    proposed: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "id": self.id,
             "description": self.description,
             "priority": self.priority,
+            "proposed": self.proposed,
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Desire":
-        return cls(data["id"], data["description"], data.get("priority", 0.5))
+        return cls(
+            data["id"],
+            data["description"],
+            data.get("priority", 0.5),
+            data.get("proposed", False),
+        )
 
 
 class IntentionStatus(Enum):
@@ -78,6 +87,12 @@ class Intention:
     status: IntentionStatus = IntentionStatus.ACTIVE
     cursor: int = 0
     replans: int = 0  # how many times this intention has been replanned
+    # Every step executed or blocked for this intention, oldest first:
+    # {"cycle", "action", "args", "ok", "observation"}.
+    taken: List[Dict[str, Any]] = field(default_factory=list)
+    # Set while a failed step awaits a new plan ({"step", "observation"}), so
+    # that if asking the LLM fails, the replan is retried, not the step.
+    pending_replan: Optional[Dict[str, Any]] = None
 
     @property
     def current_step(self) -> Optional[Step]:
@@ -112,6 +127,10 @@ class Intention:
             "status": self.status.value,
             "cursor": self.cursor,
             "replans": self.replans,
+            "taken": [dict(t) for t in self.taken],
+            "pending_replan": (
+                None if self.pending_replan is None else dict(self.pending_replan)
+            ),
         }
 
     @classmethod
@@ -123,4 +142,6 @@ class Intention:
             status=IntentionStatus(data.get("status", "active")),
             cursor=data.get("cursor", 0),
             replans=data.get("replans", 0),
+            taken=[dict(t) for t in data.get("taken", [])],
+            pending_replan=data.get("pending_replan"),
         )

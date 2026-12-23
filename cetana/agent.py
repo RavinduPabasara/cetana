@@ -20,6 +20,7 @@ awaits them, so sync and async agents share exactly the same logic.
 from __future__ import annotations
 
 import inspect
+import warnings
 from typing import (
     Any,
     Callable,
@@ -189,11 +190,16 @@ class BDIAgent:
     def run(
         self, percepts: Optional[Dict[str, Any]] = None, max_cycles: int = 20
     ) -> Trace:
-        """Cycle until every goal is resolved or nothing is worth pursuing."""
+        """Cycle until every goal is resolved or nothing is worth pursuing.
+
+        Stopping at ``max_cycles`` with work left is noted in the trace and
+        warned about (``RuntimeWarning``); call ``run()`` again to go on."""
         for i in range(max_cycles):
             self.step(percepts if i == 0 else None)
             if self._settled():
                 break
+        else:
+            self._stopped_early(max_cycles)
         return self.trace
 
     async def arun(
@@ -204,7 +210,19 @@ class BDIAgent:
             await self.astep(percepts if i == 0 else None)
             if self._settled():
                 break
+        else:
+            self._stopped_early(max_cycles)
         return self.trace
+
+    def _stopped_early(self, max_cycles: int) -> None:
+        if self._settled() or self.trace.last is None:
+            return
+        message = (
+            f"stopped after max_cycles={max_cycles} with work left; "
+            "call run() again to continue"
+        )
+        self.trace.last.add_note(message)
+        warnings.warn(message, RuntimeWarning, stacklevel=3)
 
     def _settled(self) -> bool:
         last = self.trace.last
@@ -383,6 +401,14 @@ class BDIAgent:
         if intention is None:
             return
 
+        # A failed step whose replan could not be obtained (the LLM call
+        # raised) is replanned now; the step itself is not run again.
+        if intention.pending_replan is not None:
+            record.intention = intention.desire.description
+            record.add_note("retrying the replan of a failed step")
+            yield from self._replan(intention, record)
+            return
+
         # 4. Execute the next step of the committed intention.
         step = intention.current_step
         if step is None:
@@ -404,14 +430,30 @@ class BDIAgent:
                 blocked = "needs approval, and the agent has no approver"
             elif not (yield ("approve", step, intention)):
                 blocked = "approval denied"
+            else:
+                blocked = _misfit(step, action)  # the approver may edit args
+        # Guards and the approver may have changed the arguments: record what
+        # is actually run (or was blocked), not what was planned.
+        args = frozen(step.args)
+        record.args = frozen(args)
+        record.executed = f"{step.action}({args})"
         if blocked is not None:
             record.blocked = blocked
             result = fail(f"blocked: {blocked}")
         else:
             # The action gets its own copy, so it cannot rewrite the plan.
-            result = yield ("act", action, frozen(step.args))
+            result = yield ("act", action, args)
         record.result_ok = result.ok
         record.observation = frozen(result.observation)
+        intention.taken.append(
+            {
+                "cycle": self.cycle,
+                "action": step.action,
+                "args": frozen(record.args),
+                "ok": result.ok,
+                "observation": frozen(result.observation),
+            }
+        )
 
         # 5. Observation becomes a belief either way.
         self.beliefs.adopt(
@@ -544,7 +586,7 @@ class BDIAgent:
             reason = guard(step, self.beliefs)
             if reason:
                 return str(reason)
-        return action.check_precondition(self.beliefs)
+        return _misfit(step, action) or action.check_precondition(self.beliefs)
 
     def _handle_failure(
         self,
@@ -557,6 +599,19 @@ class BDIAgent:
             self._finish(intention, IntentionStatus.FAILED, record)
             return
         intention.replans += 1
+        intention.pending_replan = {
+            "step": step.to_dict(),
+            "observation": frozen(observation),
+        }
+        yield from self._replan(intention, record)
+
+    def _replan(self, intention: Intention, record: CycleRecord) -> Ask[None]:
+        """Ask for a new plan after ``intention.pending_replan``'s failed
+        step. If the LLM call itself raises, the request stays pending and is
+        retried next cycle."""
+        pending = intention.pending_replan
+        assert pending is not None
+        step = Step.from_dict(pending["step"])
         actions = self.actions
         try:
             revised, reason = yield from self._ask(
@@ -565,18 +620,21 @@ class BDIAgent:
                 self.deliberator.replan_prompt(
                     intention.desire,
                     step,
-                    observation,
+                    pending.get("observation"),
                     self.beliefs,
                     actions,
                     self.goal_context,
                     self.cycle,
+                    taken=intention.taken,
                 ),
                 lambda reply: self.deliberator.parse_replan(reply, actions),
             )
         except DeliberationError as e:
+            intention.pending_replan = None
             record.add_note(f"replan error: {e}")
             self._finish(intention, IntentionStatus.FAILED, record)
             return
+        intention.pending_replan = None
         if revised is None:
             record.add_note(f"gave up: {reason}")
             self._finish(intention, IntentionStatus.DROPPED, record)
@@ -592,10 +650,18 @@ class BDIAgent:
         intention.status = status
         record.intention_status = status.value
         if status is IntentionStatus.SUCCEEDED:
-            self.beliefs.adopt(
-                f"achieved.{intention.desire.id}", True, Source.INFERENCE, self.cycle
-            )
+            # An LLM-proposed goal's id is the LLM's choice: keep it out of
+            # "achieved.<id>", which preconditions may rely on for your goals.
+            desire = intention.desire
+            key = f"achieved.{'proposed.' if desire.proposed else ''}{desire.id}"
+            self.beliefs.adopt(key, True, Source.INFERENCE, self.cycle)
         self.intentions.remove(intention)
+
+
+def _misfit(step: Step, action: RegisteredAction) -> Optional[str]:
+    """Why the step's (possibly edited) arguments no longer fit, or None."""
+    problem = action.check_args(step.args)
+    return None if problem is None else f"arguments do not fit: {problem}"
 
 
 def _as_result(name: str, result: Any) -> ActionResult:

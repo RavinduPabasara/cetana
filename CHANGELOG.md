@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.4.0
+
+### Fixed
+- The replan prompt did not say which steps had already run, so a replanner
+  could repeat one that had succeeded, such as a payment. It now lists every
+  step taken for the goal with its arguments and result
+  (`Intention.taken`).
+- If the LLM call raised while replanning (a timeout, a rate limit), the
+  next cycle ran the failed action again. The replan is now retried instead
+  (`Intention.pending_replan`); the action is not.
+- `why()` and the trace showed the planned arguments even when a guard or
+  the approver changed them before the action ran. They now show what ran.
+  Changed arguments are checked against the action again.
+- The LLM could name a proposed goal after a goal of yours, such as `kyc`,
+  and so set `achieved.kyc` and satisfy a precondition. LLM-proposed goals
+  are now recorded as `achieved.proposed.<id>`.
+- An action's error text was inserted raw into the replan prompt, so it
+  could add lines that looked like the prompt's own. It is now quoted.
+- `run()` and `arun()` stopped silently at `max_cycles` with work left. They
+  now note it in the trace and issue a `RuntimeWarning`.
+
+### Changed
+- A goal the LLM proposed and achieved is recorded as
+  `achieved.proposed.<id>`, not `achieved.<id>`. Goals given with `pursue()`
+  are unchanged. Intentions in older snapshots count as your own goals.
+- The replan prompt has changed, so traces with replans recorded by 0.3.1
+  need `replay_llm(strict=False)`.
+
 ## 0.3.1
 
 ### Fixed

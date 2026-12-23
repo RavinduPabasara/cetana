@@ -78,7 +78,7 @@ class TestHappyPath:
         assert agent.intention is None  # resolved
         statuses = [r.intention_status for r in trace.records if r.intention_status]
         assert statuses == ["succeeded"]
-        assert agent.beliefs.get("achieved.cook") is True
+        assert agent.beliefs.get("achieved.proposed.cook") is True
         # observations became beliefs
         assert agent.beliefs.get("last_result.add_rice") == "added 2 cups"
 
